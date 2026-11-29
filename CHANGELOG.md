@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.1.1] - 2026-11-29
+
 ### Changed
 
 - Refresh 8 Rust 1.90-compatible lockfile packages: cc 1.12.0 with its
@@ -17,8 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   clap and h2 are direct requirements; hyper, ipnet and toml_parser are reached
   through axum, reqwest, hyper-util and toml, and cc with find-msvc-tools is a
   build dependency of ring. No advisory applied: cargo-audit and osv-scanner were
-  clean before and after, so `Cargo.toml` and the crate version are unchanged and
-  the seven existing manifest floors still bind.
+  clean before and after. Dependency requirements and the seven existing manifest
+  security floors are unchanged.
 - The HTTP refresh sits on the gateway's own paths. hyper 1.13.0 rejects a
   final body chunk shorter than `content-length`, drops `Content-Length` when
   a response also sends `Transfer-Encoding`, and strips every header named in
@@ -857,7 +859,8 @@ gaps, and 45 smaller findings. The suite grew from 126 tests to 212.
 
 ---
 
-[Unreleased]: https://github.com/slb350/octoroute/compare/v3.1.0...HEAD
+[Unreleased]: https://github.com/slb350/octoroute/compare/v3.1.1...HEAD
+[3.1.1]: https://github.com/slb350/octoroute/compare/v3.1.0...v3.1.1
 [3.1.0]: https://github.com/slb350/octoroute/compare/v3.0.8...v3.1.0
 [3.0.8]: https://github.com/slb350/octoroute/compare/v3.0.7...v3.0.8
 [3.0.7]: https://github.com/slb350/octoroute/compare/v3.0.6...v3.0.7
