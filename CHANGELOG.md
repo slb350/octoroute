@@ -19,12 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   build dependency of ring. No advisory applied: cargo-audit and osv-scanner were
   clean before and after, so `Cargo.toml` and the crate version are unchanged and
   the seven existing manifest floors still bind.
-- The HTTP refresh sits on the gateway's own paths. hyper 1.13.0 fixes, among
-  others, a final body chunk shorter than `content-length`, a dropped
-  `Content-Length` when a response also sends `Transfer-Encoding`, and stripping
-  every header named in each `Connection` header on the HTTP/2 path. h2 0.4.21
-  derives its default concurrent-reset-stream ceiling from the negotiated
-  concurrent-stream limit with a 5-second window, lets one empty DATA frame
+- The HTTP refresh sits on the gateway's own paths. hyper 1.13.0 rejects a
+  final body chunk shorter than `content-length`, drops `Content-Length` when
+  a response also sends `Transfer-Encoding`, and strips every header named in
+  each `Connection` header on the HTTP/2 path. h2 0.4.21 derives its default
+  concurrent-reset-stream ceiling from the configured concurrent-stream limit
+  (or a larger default when unset) with a 5-second window, lets one empty DATA frame
   follow a non-empty one, and releases stream windows when SETTINGS shrink them.
 - toml_parser 1.1.7 errors instead of overflowing the stack for a document with
   many dotted keys, per its changelog. It arrives under the locked toml 0.9.12,
