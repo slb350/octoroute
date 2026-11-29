@@ -9,6 +9,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Refresh 8 Rust 1.90-compatible lockfile packages: cc 1.12.0 with its
+  find-msvc-tools 0.1.16, clap 4.6.10 (whose clap_builder 4.6.7 skew now matches
+  at 4.6.10), h2 0.4.21, hyper 1.13.0, ipnet 2.12.3, and toml_parser 1.1.7.
+  clap and h2 are direct requirements; hyper, ipnet and toml_parser are reached
+  through axum, reqwest, hyper-util and toml, and cc with find-msvc-tools is a
+  build dependency of ring. No advisory applied: cargo-audit and osv-scanner were
+  clean before and after, so `Cargo.toml` and the crate version are unchanged and
+  the seven existing manifest floors still bind.
+- The HTTP refresh sits on the gateway's own paths. hyper 1.13.0 rejects a
+  final body chunk shorter than `content-length`, drops `Content-Length` when
+  a response also sends `Transfer-Encoding`, and strips every header named in
+  each `Connection` header on the HTTP/2 path. h2 0.4.21 derives its default
+  concurrent-reset-stream ceiling from the configured concurrent-stream limit
+  (or a larger default when unset) with a 5-second window, lets one empty DATA frame
+  follow a non-empty one, and releases stream windows when SETTINGS shrink them.
+- toml_parser 1.1.7 errors instead of overflowing the stack for a document with
+  many dotted keys, per its changelog. It arrives under the locked toml 0.9.12,
+  so config parsing gains the fix without the semver-major move to toml 1.x.
+  ipnet 2.12.3 rejects compressed IPv6 addresses with too many groups and IPv4
+  octets with a leading zero, per the upstream `RELEASES.md`.
+- cc 1.12.0 and find-msvc-tools 0.1.16 are locked for the ring build; the
+  find-msvc-tools fixes (null `BSTR` guard, COM enumerator loop) are Windows-only
+  and are not compiled for a supported target.
+
 ## [3.1.0] - 2026-11-23
 
 ### Changed
