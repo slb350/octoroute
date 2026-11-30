@@ -1,13 +1,11 @@
 //! End-to-end v4 control-plane contracts: scoped auth, lane leases, quota hysteresis,
 //! overrides, reactive 429 cooldowns, external_managed usage reporting, and atomic reload.
 
-mod v4_support;
-
+use super::v4_support::{EnvMap, send_json, v4_config};
 use axum::http::{Method, StatusCode};
 use octoroute::gateway::fabric::{FabricConfig, FabricGatewayService, fabric_gateway_app};
 use serde_json::json;
 use tempfile::TempDir;
-use v4_support::{EnvMap, send_json, v4_config};
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{method, path},

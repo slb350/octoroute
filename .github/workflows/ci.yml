@@ -159,8 +159,13 @@ jobs:
     needs: mutation-policy
     if: needs.mutation-policy.outputs.run == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, linux, x64, homelab-1, octoroute-mutants]
-    # A full v4 2,346-mutant sweep reached ~95% at 180 minutes on homelab-1 with CARGO_INCREMENTAL=0 (2026-11-30).
-    timeout-minutes: 300
+    # Keep incremental compilation enabled for the workspace crate across mutants
+    # (dtolnay/rust-toolchain otherwise injects CARGO_INCREMENTAL=0, turning ~4s
+    # incremental mutant rebuilds into ~15-20s full crate rebuilds while sccache
+    # already caches non-incremental external dependencies).
+    env:
+      CARGO_INCREMENTAL: "1"
+    timeout-minutes: 240
     steps:
       # cargo-mutants builds every mutant in its own scratch copy of the tree, which excludes
       # target/, so an ordinary clean checkout loses nothing.

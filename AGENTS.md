@@ -314,9 +314,7 @@ src/
       unknown_types.rs        # process-global skipped-unknown-upstream-type counter
       usage_tap.rs            # zero-prompt-logging JSON/SSE passive token accounting
 tests/
-  gateway_v3.rs
-  gateway_v4_control.rs       # end-to-end v4 scoped auth, leases, quotas, 429 cooldowns, overrides, reload
-  gateway_v4_routing.rs       # end-to-end v4 native /v1/messages & /v1/responses, Strata, session pinning, tiers
+  gateway.rs                  # consolidated v3 + v4 control-plane & routing integration suites (tests/gateway_suite/)
   main_process.rs             # executable exit, startup, and SIGTERM contracts
   source_hygiene.rs           # cfg-gate and source-layout conventions
 ```

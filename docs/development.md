@@ -138,8 +138,8 @@ for Codex lifecycle and environment assertions. Tests should assert exact
 request bodies and bounded headers, and should use zero-contact or
 environment-read assertions for privacy guarantees. The OpenCode-style
 Anthropic tool/SSE and Codex end-to-end cases live in `src/gateway/fabric/service_tests/`.
-End-to-end v4 control-plane and routing tests live in
-`tests/gateway_v4_control.rs` and `tests/gateway_v4_routing.rs`.
+End-to-end v3/v4 control-plane and routing tests live under
+`tests/gateway_suite/` (compiled as a single `tests/gateway.rs` binary).
 
 Prefer one contract test with shared setup over overlapping scenarios. Preserve
 unique boundary, privacy, and process assertions when consolidating tests.

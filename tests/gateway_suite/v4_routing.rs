@@ -2,8 +2,7 @@
 //! Strata/oMLX pools & shared hardware resource groups, implicit `X-Octoroute-Session` pinning,
 //! and headroom-driven tiered routing.
 
-mod v4_support;
-
+use super::v4_support::{EnvMap, send_json, v4_config};
 use axum::{
     body::{Body, to_bytes},
     http::{Method, Request, StatusCode},
@@ -11,7 +10,6 @@ use axum::{
 use octoroute::gateway::fabric::{FabricGatewayService, fabric_gateway_app};
 use serde_json::json;
 use tower::ServiceExt;
-use v4_support::{EnvMap, send_json, v4_config};
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{body_json, header, method, path},
