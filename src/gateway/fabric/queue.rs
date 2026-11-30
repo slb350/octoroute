@@ -292,10 +292,14 @@ mod tests {
         tokio::task::yield_now().await;
         let high = spawn_waiter(RoutePriority::High, "high");
 
-        // Wait until all three waiters are queued.
-        while sem.queued() < 3 {
+        // Wait until all three waiters are queued (bounded so broken queue mutants fail fast).
+        for _ in 0..1_000 {
+            if sem.queued() >= 3 {
+                break;
+            }
             tokio::task::yield_now().await;
         }
+        assert_eq!(sem.queued(), 3, "all three waiters must enqueue");
         drop(held);
 
         low.await.expect("low task");
