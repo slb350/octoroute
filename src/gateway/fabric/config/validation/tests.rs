@@ -15,7 +15,7 @@ use super::{
     DEFAULT_MEMBER_MAX_IN_FLIGHT, DEFAULT_PROVIDER_MAX_IN_FLIGHT,
     DEFAULT_PROVIDER_READINESS_TIMEOUT_MS,
 };
-use crate::gateway::fabric::{FabricConfig, FabricConfigError};
+use crate::gateway::fabric::{FabricConfig, FabricConfigError, net_guard::LocalIpPolicy};
 
 const FIELD: &str = "fabric.providers.endpoint";
 
@@ -69,8 +69,9 @@ fn endpoint_paths_are_normalized_with_a_trailing_slash() {
 /// `local-only` promises the request does not leave the trusted network, and a
 /// member address is the only thing that promise rests on.
 #[test]
-fn local_members_must_be_on_a_trusted_address() {
+fn local_members_validate_ip_literals_and_allow_hostnames_for_dial_time_guard() {
     const MEMBER: &str = "fabric.local_pools.members.base_url";
+    let policy = LocalIpPolicy::default();
     for trusted in [
         "http://127.0.0.1:8080/",
         "http://10.0.0.4:8080/",
@@ -79,25 +80,28 @@ fn local_members_must_be_on_a_trusted_address() {
         "http://169.254.10.1:8080/",
         "http://[::1]:8080/",
         "http://[fd00::1]:8080/",
+        "https://ai-1.internal:8000/",
+        "https://studio.ts.net:8000/",
     ] {
         let url = validate_url(MEMBER, trusted, false).expect("parses");
-        validate_local_member_url(MEMBER, &url)
-            .unwrap_or_else(|_| panic!("`{trusted}` is a trusted address"));
+        validate_local_member_url(MEMBER, &url, &policy)
+            .unwrap_or_else(|_| panic!("`{trusted}` should be accepted"));
     }
-    for public in [
+    for public_ip in [
         "http://93.184.216.34:8080/",
-        "http://api.example.com:8080/",
-        "http://localhost:8080/",
-        "http://strix.local:8080/",
-        "http://worker.internal:8080/",
-        "http://worker.home.arpa:8080/",
+        "http://100.64.0.10:8080/",
         "http://[2606:2800:220:1:248:1893:25c8:1946]:8080/",
         "http://8.8.8.8:8080/",
     ] {
-        let url = validate_url(MEMBER, public, false).expect("parses");
-        validate_local_member_url(MEMBER, &url)
-            .expect_err(&format!("`{public}` must not satisfy local-only"));
+        let url = validate_url(MEMBER, public_ip, false).expect("parses");
+        validate_local_member_url(MEMBER, &url, &policy).expect_err(&format!(
+            "`{public_ip}` must not satisfy default local policy"
+        ));
     }
+    // Tailscale CGNAT is accepted when explicitly opted into via trusted_local_cidrs.
+    let ts_policy = LocalIpPolicy::new(vec!["100.64.0.0/10".parse().expect("cidr")]);
+    let ts_url = validate_url(MEMBER, "http://100.64.0.10:8080/", false).expect("parses");
+    validate_local_member_url(MEMBER, &ts_url, &ts_policy).expect("tailscale IP opted in");
 }
 
 /// Bounded identifiers: each validator's length limit is exact and its charset
@@ -334,6 +338,7 @@ fn environment_variable_names_are_length_bounded() {
 #[test]
 fn link_local_addresses_are_trusted_in_both_families() {
     const MEMBER: &str = "fabric.local_pools.members.base_url";
+    let policy = LocalIpPolicy::default();
     for trusted in [
         "http://169.254.10.1:8080/",
         "http://[fe80::1]:8080/",
@@ -341,14 +346,12 @@ fn link_local_addresses_are_trusted_in_both_families() {
         "http://[febf::1]:8080/",
     ] {
         let url = validate_url(MEMBER, trusted, false).expect("parses");
-        validate_local_member_url(MEMBER, &url)
+        validate_local_member_url(MEMBER, &url, &policy)
             .unwrap_or_else(|_| panic!("`{trusted}` is link-local and must be trusted"));
     }
-    // fec0::/10 was site-local and is deprecated, not link-local: the mask is
-    // fe80::/10, not fe00::/8.
     for rejected in ["http://[fec0::1]:8080/", "http://[fe00::1]:8080/"] {
         let url = validate_url(MEMBER, rejected, false).expect("parses");
-        validate_local_member_url(MEMBER, &url)
+        validate_local_member_url(MEMBER, &url, &policy)
             .expect_err(&format!("`{rejected}` is not link-local"));
     }
 }
@@ -374,11 +377,14 @@ fn line_column_never_slices_across_a_character_boundary() {
 fn omitted_fields_resolve_to_the_documented_runtime_defaults() {
     let config = FabricConfig::from_toml(
         r#"
-config_version = 3
+config_version = 4
 [server]
 host = "127.0.0.1"
 port = 8081
+[[server.clients]]
+name = "default"
 api_key_env = "OCTOROUTE_API_KEY"
+role = "admin"
 [fabric]
 [[fabric.local_pools]]
 name = "local"
@@ -401,7 +407,10 @@ default_model = "route"
 [[routing.routes]]
 model = "route"
 privacy = "cloud_allowed"
-steps = ["pool:local", "provider:cloud"]
+[[routing.routes.tiers]]
+targets = ["pool:local"]
+[[routing.routes.tiers]]
+targets = ["provider:cloud"]
 "#,
     )
     .expect("configuration using every assigned default");
@@ -451,4 +460,125 @@ steps = ["pool:local", "provider:cloud"]
         assert_eq!(actual, expected, "omitted {field}");
     }
     assert_eq!(config.observability.log_level, "info");
+}
+
+#[test]
+fn v4_field_validators_enforce_exact_bounds_and_charset() {
+    use super::fields::{
+        validate_cidr, validate_local_member_url, validate_percentage, validate_relative_path,
+        validate_usize_max,
+    };
+    use crate::gateway::fabric::LocalIpPolicy;
+
+    let policy = LocalIpPolicy::default();
+    let max_host = format!("http://{}.{}:8000", "a".repeat(63), "b".repeat(189));
+    let max_url = reqwest::Url::parse(&max_host).expect("url");
+    assert_eq!(max_url.host_str().expect("host").len(), 253);
+    validate_local_member_url(FIELD, &max_url, &policy).expect("253-byte hostname accepted");
+    let over_host = format!("http://{}.{}:8000", "a".repeat(63), "b".repeat(190));
+    let over_url = reqwest::Url::parse(&over_host).expect("url");
+    validate_local_member_url(FIELD, &over_url, &policy).expect_err("254-byte hostname rejected");
+    for bad_host in [
+        "http://.leading.local:8000",
+        "http://trailing.local.:8000",
+        "http://bad_host.local:8000",
+    ] {
+        let bad_url = reqwest::Url::parse(bad_host).expect("url");
+        validate_local_member_url(FIELD, &bad_url, &policy)
+            .expect_err(&format!("{bad_host} must be rejected"));
+    }
+
+    validate_cidr(FIELD, "100.64.0.0/10").expect("non-zero CIDR accepted");
+    validate_cidr(FIELD, "0.0.0.0/0").expect_err("wildcard v4 CIDR rejected");
+    validate_cidr(FIELD, "::/0").expect_err("wildcard v6 CIDR rejected");
+
+    let exact_256 = "a".repeat(256);
+    assert_eq!(
+        validate_relative_path(FIELD, &format!("/{exact_256}")).expect("256-byte path"),
+        exact_256
+    );
+    for bad_path in [
+        "",
+        "///",
+        &"a".repeat(257),
+        "v1/../health",
+        "health?a=1",
+        "health#top",
+        "health check",
+    ] {
+        validate_relative_path(FIELD, bad_path)
+            .expect_err(&format!("relative path `{bad_path}` must be rejected"));
+    }
+
+    for ok_pct in [0.0, 50.0, 100.0] {
+        validate_percentage(FIELD, ok_pct).expect("valid percentage");
+    }
+    for bad_pct in [-0.1, 100.1, f64::NAN, f64::INFINITY] {
+        validate_percentage(FIELD, bad_pct).expect_err("invalid percentage");
+    }
+
+    validate_usize_max(FIELD, 0, 10).expect("zero ok");
+    validate_usize_max(FIELD, 10, 10).expect("max ok");
+    validate_usize_max(FIELD, 11, 10).expect_err("over max rejected");
+}
+
+#[test]
+fn external_managed_and_quota_window_validation_reject_every_invalid_shape() {
+    let base = include_str!("../../../../../config.toml");
+    for forbidden in [
+        "endpoint = \"https://api.example.com/v1\"",
+        "protocol = \"open_ai\"",
+        "api_key_env = \"OPENAI_API_KEY\"",
+        "api_key_command = [\"echo\", \"k\"]",
+        "executable = \"codex\"",
+        "temperature = 0.2",
+        "max_tokens = 1024",
+        "profile = \"open_router_auto\"",
+    ] {
+        let input = base.replacen(
+            "kind = \"external_managed\"\nmodel = \"gpt-5.6-sol\"",
+            &format!("kind = \"external_managed\"\nmodel = \"gpt-5.6-sol\"\n{forbidden}"),
+            1,
+        );
+        FabricConfig::from_toml(&input)
+            .expect_err(&format!("external_managed must reject `{forbidden}`"));
+    }
+
+    // Equal admit and hard caps are valid on both window and squeeze step.
+    let equal_caps = base
+        .replacen(
+            "admit_cap_pct = 65.0\nhard_cap_pct = 75.0",
+            "admit_cap_pct = 70.0\nhard_cap_pct = 70.0",
+            1,
+        )
+        .replacen(
+            "before_reset_hours = 24.0, admit_cap_pct = 80.0, hard_cap_pct = 90.0",
+            "before_reset_hours = 24.0, admit_cap_pct = 80.0, hard_cap_pct = 80.0",
+            1,
+        );
+    FabricConfig::from_toml(&equal_caps).expect("equal caps accepted");
+
+    let bad_window_hard = base.replacen(
+        "admit_cap_pct = 65.0\nhard_cap_pct = 75.0",
+        "admit_cap_pct = 75.0\nhard_cap_pct = 70.0",
+        1,
+    );
+    FabricConfig::from_toml(&bad_window_hard).expect_err("window hard_cap < admit_cap rejected");
+
+    let bad_squeeze_hard = base.replacen(
+        "before_reset_hours = 24.0, admit_cap_pct = 80.0, hard_cap_pct = 90.0",
+        "before_reset_hours = 24.0, admit_cap_pct = 85.0, hard_cap_pct = 80.0",
+        1,
+    );
+    FabricConfig::from_toml(&bad_squeeze_hard).expect_err("squeeze hard_cap < admit_cap rejected");
+
+    for bad_hours in ["0.0", "-1.0", "inf"] {
+        let bad_squeeze_hours = base.replacen(
+            "before_reset_hours = 24.0",
+            &format!("before_reset_hours = {bad_hours}"),
+            1,
+        );
+        FabricConfig::from_toml(&bad_squeeze_hours)
+            .expect_err(&format!("before_reset_hours={bad_hours} rejected"));
+    }
 }

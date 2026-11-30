@@ -203,3 +203,26 @@ fn modalities_are_constrained_to_text() {
         assert!(error.is_incompatible(), "{rejected} must be incompatible");
     }
 }
+
+#[test]
+fn stream_options_accepts_boolean_or_null_include_usage_and_rejects_other_types() {
+    let config = config();
+    for accepted in [
+        json!({"include_usage": true}),
+        json!({"include_usage": false}),
+        json!({"include_usage": null}),
+        Value::Null,
+    ] {
+        build_request(
+            &config.providers["kimi"],
+            &request(chat(json!({"stream_options": accepted.clone()}))),
+        )
+        .unwrap_or_else(|_| panic!("stream_options {accepted} must translate"));
+    }
+    let error = build_request(
+        &config.providers["kimi"],
+        &request(chat(json!({"stream_options": {"include_usage": "yes"}}))),
+    )
+    .expect_err("non-boolean include_usage must fail closed");
+    assert!(error.is_incompatible());
+}

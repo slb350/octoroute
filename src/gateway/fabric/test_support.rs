@@ -14,13 +14,15 @@ pub(super) fn shared_http_client() -> Client {
         .clone()
 }
 
-/// The parsed repository `config.toml`, cached once per test process.
+/// The parsed repository `config.toml` (with `:memory:` state DB for isolated tests).
 pub(super) fn example_config() -> FabricConfig {
     static CONFIG: OnceLock<FabricConfig> = OnceLock::new();
     CONFIG
         .get_or_init(|| {
-            FabricConfig::from_toml(include_str!("../../../config.toml"))
-                .expect("repository example")
+            let mut config = FabricConfig::from_toml(include_str!("../../../config.toml"))
+                .expect("repository example");
+            config.server.state_db = ":memory:".to_string();
+            config
         })
         .clone()
 }

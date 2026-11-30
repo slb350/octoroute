@@ -1,44 +1,56 @@
-//! Authenticated v3 orchestration for virtual routes and local inference pools.
-//!
-//! [`routing`] holds the route executor and [`responses`] the error mapping and
-//! response decoration, so this module stays the service surface itself.
+//! Authenticated v4 orchestration with atomic config reload, scoped auth, and SQLite state.
 
+mod budget;
+pub(crate) mod control;
+mod local_step;
+mod provider_step;
 mod responses;
 mod routing;
+mod runtime;
 
 #[cfg(test)]
+mod budget_tests;
+#[cfg(test)]
 mod mutation_tests;
+#[cfg(test)]
+mod routing_tests;
 
-use responses::{resolve_secret, route_error};
+pub use runtime::{FabricGatewayServiceBuildError, FabricReadiness, ReloadError};
+
+use responses::route_error;
+use routing::DispatchContext;
+use runtime::{
+    LiveRuntime, ReloadSource, body_read_error_response, build_live_runtime,
+    fresh_readiness_snapshot, read_bounded_body_before_deadline,
+};
 
 use super::http_support::{
-    FixedWindowRateLimiter, MetadataAuthorizationError, error_response, header_bytes,
-    hold_response_guard, metadata_authorization_error, rate_limit_response,
+    MetadataAuthorizationError, error_response, header_bytes, hold_response_guard,
+    metadata_authorization_error, rate_limit_response,
 };
-use super::metrics::FabricMetrics;
 use super::{
-    FabricConfig, FabricTransport, FabricTransportError, FabricUpstreamTransport, LlamaCppPool,
-    LlamaCppPoolBuildError, PoolAdmissionState, PrivacyDirective, ProviderAdmissionState,
-    ProviderRegistry, ProviderRegistryBuildError,
+    FabricConfig, FabricTransport, FabricTransportError, FabricUpstreamTransport,
+    PoolAdmissionState, PrivacyDirective, net_guard::build_local_http_client,
+    policy::RequestDirectives, state::StateStore,
 };
 use crate::gateway::{
-    auth::BearerAuthenticator, env::Environment, http_client::build as build_http_client,
-    request::GatewayRequest,
+    auth::{AuthError, AuthenticatedClient, ClientRole},
+    env::{DotenvEnvironment, Environment, ProcessEnvironment},
+    http_client::build as build_http_client,
+    request::{GatewayRequest, InboundProtocol},
 };
 use axum::{
     body::{Body, Bytes},
     http::{HeaderMap, Request, Response, StatusCode},
 };
-use bytes::BytesMut;
-use futures_util::{StreamExt, future::join_all};
+use futures_util::future::join_all;
 use reqwest::Client;
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    path::{Path, PathBuf},
+    sync::{Arc, RwLock},
     time::{Duration, Instant},
 };
-use thiserror::Error;
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Mutex, OwnedSemaphorePermit};
 use uuid::Uuid;
 
 const DESTINATION_HEADER: &str = "x-octoroute-destination";
@@ -49,84 +61,25 @@ const POOL_HEADER: &str = "x-octoroute-pool";
 const MEMBER_HEADER: &str = "x-octoroute-member";
 const MODEL_REVISION_HEADER: &str = "x-octoroute-model-revision";
 const PROVIDER_HEADER: &str = "x-octoroute-provider";
+const SESSION_HEADER: &str = "x-octoroute-session";
+const RESET_AT_HEADER: &str = "x-octoroute-reset-at";
 pub(super) const TARGET_HEADER: &str = "x-octoroute-target";
 
-/// Executable v3 gateway service for ordered local-pool and provider routes.
+/// Executable v4 gateway service with hot reload and embedded SQLite state.
 pub struct FabricGatewayService<T> {
-    config: Arc<FabricConfig>,
-    authenticator: BearerAuthenticator,
-    pools: BTreeMap<String, LlamaCppPool>,
-    providers: ProviderRegistry,
-    metrics: Arc<FabricMetrics>,
-    transport: T,
-    reachable_pools: BTreeSet<String>,
-    reachable_providers: BTreeSet<String>,
-    model_ids: Vec<String>,
-    inbound_permits: Arc<Semaphore>,
-    rate_limiter: FixedWindowRateLimiter,
+    live: RwLock<Arc<LiveRuntime>>,
+    pub(super) store: StateStore,
+    pub(super) transport: T,
+    provider_client: Client,
+    reload_source: Option<ReloadSource>,
     readiness_cache: Mutex<Option<(Instant, FabricReadiness)>>,
-}
-
-/// How long an unauthenticated readiness answer may be reused.
-const READINESS_SNAPSHOT_TTL: Duration = Duration::from_secs(5);
-
-/// Bounded v3 readiness snapshot.
-#[derive(Debug, Clone)]
-pub struct FabricReadiness {
-    pools: BTreeMap<String, PoolAdmissionState>,
-    providers: BTreeMap<String, ProviderAdmissionState>,
-}
-
-impl FabricReadiness {
-    pub fn pools(&self) -> &BTreeMap<String, PoolAdmissionState> {
-        &self.pools
-    }
-
-    pub fn providers(&self) -> &BTreeMap<String, ProviderAdmissionState> {
-        &self.providers
-    }
-
-    /// Whether the gateway can serve a request now.
-    ///
-    /// Any ready target makes the gateway ready. `degraded` is the finer signal:
-    /// a gateway whose whole local fleet is down but whose cloud providers are
-    /// up will answer every request, and bill for it, while `/health` says
-    /// nothing is wrong.
-    pub fn is_ready(&self) -> bool {
-        self.pools
-            .values()
-            .any(|state| *state == PoolAdmissionState::Ready)
-            || self
-                .providers
-                .values()
-                .any(|state| *state == ProviderAdmissionState::Ready)
-    }
-
-    /// Whether some configured target is unavailable while others still serve.
-    pub fn is_degraded(&self) -> bool {
-        let unready_pools = self.pools.values().any(|state| {
-            !matches!(
-                state,
-                PoolAdmissionState::Ready | PoolAdmissionState::Busy | PoolAdmissionState::Disabled
-            )
-        });
-        let unready_providers = self.providers.values().any(|state| {
-            !matches!(
-                state,
-                ProviderAdmissionState::Ready
-                    | ProviderAdmissionState::Busy
-                    | ProviderAdmissionState::Disabled
-            )
-        });
-        self.is_ready() && (unready_pools || unready_providers)
-    }
 }
 
 impl<T> FabricGatewayService<T>
 where
     T: FabricUpstreamTransport,
 {
-    /// Build the v3 service without resolving provider credentials.
+    /// Build the v4 service without resolving provider credentials.
     pub fn new<E>(
         config: FabricConfig,
         environment: E,
@@ -135,11 +88,25 @@ where
     where
         E: Environment + Send + Sync + 'static,
     {
-        let client = build_http_client().map_err(FabricTransportError::HttpClient)?;
-        Self::with_client(config, environment, transport, client)
+        let provider_client = build_http_client().map_err(FabricTransportError::HttpClient)?;
+        let local_client = build_local_http_client(
+            config.local_ip_policy(),
+            config.server.local_ca_cert_path.as_deref().map(Path::new),
+        )?;
+        let store = StateStore::open_configured(&config.server.state_db)?;
+        Self::with_clients_and_store(
+            config,
+            environment,
+            transport,
+            local_client,
+            provider_client,
+            store,
+            None,
+        )
     }
 
-    /// Build the v3 service over one caller-supplied pooled client.
+    /// Build the v4 service over caller-supplied pooled HTTP clients and an explicit SQLite store.
+    #[cfg(test)]
     pub(crate) fn with_client<E>(
         config: FabricConfig,
         environment: E,
@@ -149,66 +116,175 @@ where
     where
         E: Environment + Send + Sync + 'static,
     {
-        let environment: Arc<dyn Environment + Send + Sync> = Arc::new(environment);
-        let inbound_key = resolve_secret(
-            environment.as_ref(),
-            "server.api_key_env",
-            config.server.api_key_env.as_str(),
-        )?;
-        let mut pools = BTreeMap::new();
-        for (name, pool_config) in &config.local_pools {
-            if !pool_config.enabled {
-                continue;
-            }
-            let pool = LlamaCppPool::with_client(pool_config, environment.as_ref(), client.clone())
-                .map_err(|source| FabricGatewayServiceBuildError::Pool {
-                    pool: name.clone(),
-                    source,
-                })?;
-            pools.insert(name.clone(), pool);
-        }
-        let metrics = Arc::new(FabricMetrics::new(&config));
-        let providers =
-            ProviderRegistry::new(&config.providers, environment, Arc::clone(&metrics), client)?;
-        let mut reachable_pools = BTreeSet::new();
-        let mut reachable_providers = BTreeSet::new();
-        for step in config.routes.values().flat_map(|route| &route.steps) {
-            match step {
-                super::RouteTarget::LocalPool(name) => {
-                    reachable_pools.insert(name.clone());
-                }
-                super::RouteTarget::Provider(name) => {
-                    reachable_providers.insert(name.clone());
-                }
-            }
-        }
-
-        let mut model_ids = BTreeSet::from(["auto".to_string()]);
-        model_ids.extend(config.routes.keys().cloned());
-
-        Ok(Self {
-            authenticator: BearerAuthenticator::new(inbound_key),
-            inbound_permits: Arc::new(Semaphore::new(config.server.max_in_flight)),
-            rate_limiter: FixedWindowRateLimiter::new(config.server.requests_per_minute),
-            config: Arc::new(config),
-            pools,
-            providers,
-            metrics,
+        let store = StateStore::in_memory()?;
+        Self::with_clients_and_store(
+            config,
+            environment,
             transport,
-            reachable_pools,
-            reachable_providers,
-            model_ids: model_ids.into_iter().collect(),
+            client.clone(),
+            client,
+            store,
+            None,
+        )
+    }
+
+    fn with_clients_and_store<E>(
+        config: FabricConfig,
+        environment: E,
+        transport: T,
+        local_client: Client,
+        provider_client: Client,
+        store: StateStore,
+        reload_source: Option<ReloadSource>,
+    ) -> Result<Self, FabricGatewayServiceBuildError>
+    where
+        E: Environment + Send + Sync + 'static,
+    {
+        let runtime = build_live_runtime(
+            config,
+            Arc::new(environment),
+            local_client,
+            provider_client.clone(),
+            &store,
+        )?;
+        Ok(Self {
+            live: RwLock::new(Arc::new(runtime)),
+            store,
+            transport,
+            provider_client,
+            reload_source,
             readiness_cache: Mutex::new(None),
         })
     }
 
-    /// Authenticate, route, dispatch, and stream one bounded chat-completions request.
+    fn runtime(&self) -> Arc<LiveRuntime> {
+        Arc::clone(
+            &self
+                .live
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// Atomically swap in a freshly validated configuration + `.env` while keeping active streams/leases intact.
+    pub fn reload_from_config<E>(
+        &self,
+        config: FabricConfig,
+        environment: E,
+    ) -> Result<(), FabricGatewayServiceBuildError>
+    where
+        E: Environment + Send + Sync + 'static,
+    {
+        let local_client = build_local_http_client(
+            config.local_ip_policy(),
+            config.server.local_ca_cert_path.as_deref().map(Path::new),
+        )?;
+        let next = build_live_runtime(
+            config,
+            Arc::new(environment),
+            local_client,
+            self.provider_client.clone(),
+            &self.store,
+        )?;
+        {
+            let mut guard = self
+                .live
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if restart_required_fields_changed(&guard.config.server, &next.config.server) {
+                tracing::warn!(
+                    "server.host, server.port, and server.state_db changes require a process restart to take effect"
+                );
+            }
+            *guard = Arc::new(next);
+        }
+        if let Ok(mut cache) = self.readiness_cache.try_lock() {
+            *cache = None;
+        }
+        tracing::info!("Octoroute configuration reloaded atomically");
+        Ok(())
+    }
+
+    /// Reload configuration and optional `.env` from the configured filesystem path.
+    pub fn reload_from_disk(&self) -> Result<(), ReloadError> {
+        let Some(source) = &self.reload_source else {
+            return Err(ReloadError::NoConfigPath);
+        };
+        let input = std::fs::read_to_string(&source.config_path).map_err(ReloadError::ReadFile)?;
+        let config = FabricConfig::from_toml(&input)?;
+        let environment =
+            DotenvEnvironment::from_optional_path(&source.dotenv_path, ProcessEnvironment)
+                .map_err(|e| ReloadError::Dotenv(e.to_string()))?;
+        self.reload_from_config(config, environment)?;
+        Ok(())
+    }
+
+    /// Handle one OpenAI Chat Completions request from pre-read bytes (useful in unit tests).
     pub async fn handle_chat(&self, headers: &HeaderMap, bytes: Bytes) -> Response<Body> {
-        let (request_id, permit) = match self.preflight(headers) {
+        self.handle_inference_bytes(headers, bytes, InboundProtocol::ChatCompletions)
+            .await
+    }
+
+    /// Handle one bounded HTTP OpenAI Chat Completions request.
+    pub async fn handle_http_chat(&self, request: Request<Body>) -> Response<Body> {
+        self.handle_http_inference(request, InboundProtocol::ChatCompletions)
+            .await
+    }
+
+    /// Handle one bounded HTTP inference request for `protocol`.
+    pub async fn handle_http_inference(
+        &self,
+        request: Request<Body>,
+        protocol: InboundProtocol,
+    ) -> Response<Body> {
+        let runtime = self.runtime();
+        let (parts, body) = request.into_parts();
+        let accept_x_api_key = protocol == InboundProtocol::AnthropicMessages;
+        let (request_id, client, permit) =
+            match self.preflight(&runtime, &parts.headers, accept_x_api_key) {
+                Ok(preflight) => preflight,
+                Err(response) => return *response,
+            };
+        let bytes = match read_bounded_body_before_deadline(
+            body,
+            runtime.config.server.max_request_bytes,
+            Duration::from_millis(runtime.config.server.request_body_timeout_ms),
+        )
+        .await
+        {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return hold_response_guard(body_read_error_response(error, &request_id), permit);
+            }
+        };
+        let response = self
+            .handle_authorized_inference(
+                &runtime,
+                client,
+                &parts.headers,
+                bytes,
+                protocol,
+                &request_id,
+            )
+            .await;
+        hold_response_guard(response, permit)
+    }
+
+    /// Handle one bounded inference request from pre-read bytes for `protocol`.
+    pub async fn handle_inference_bytes(
+        &self,
+        headers: &HeaderMap,
+        bytes: Bytes,
+        protocol: InboundProtocol,
+    ) -> Response<Body> {
+        let runtime = self.runtime();
+        let accept_x_api_key = protocol == InboundProtocol::AnthropicMessages;
+        let (request_id, client, permit) = match self.preflight(&runtime, headers, accept_x_api_key)
+        {
             Ok(preflight) => preflight,
             Err(response) => return *response,
         };
-        if bytes.len() > self.config.server.max_request_bytes {
+        if bytes.len() > runtime.config.server.max_request_bytes {
             return hold_response_guard(
                 error_response(
                     StatusCode::PAYLOAD_TOO_LARGE,
@@ -221,67 +297,54 @@ where
             );
         }
         let response = self
-            .handle_authorized_chat(headers, bytes, &request_id)
+            .handle_authorized_inference(&runtime, client, headers, bytes, protocol, &request_id)
             .await;
         hold_response_guard(response, permit)
     }
 
-    /// Authenticate headers before reading a bounded HTTP body.
-    pub async fn handle_http_chat(&self, request: Request<Body>) -> Response<Body> {
-        let (parts, body) = request.into_parts();
-        let (request_id, permit) = match self.preflight(&parts.headers) {
-            Ok(preflight) => preflight,
-            Err(response) => return *response,
-        };
-        let bytes = match read_bounded_body_before_deadline(
-            body,
-            self.config.server.max_request_bytes,
-            Duration::from_millis(self.config.server.request_body_timeout_ms),
-        )
-        .await
-        {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                return hold_response_guard(body_read_error_response(error, &request_id), permit);
-            }
-        };
-        let response = self
-            .handle_authorized_chat(&parts.headers, bytes, &request_id)
-            .await;
-        hold_response_guard(response, permit)
-    }
-
-    pub(super) fn authorize_metadata(
+    pub(super) fn authorize_role(
         &self,
         headers: &HeaderMap,
-    ) -> Result<(), MetadataAuthorizationError> {
-        if header_bytes(headers) > self.config.server.max_header_bytes {
+        required_role: ClientRole,
+    ) -> Result<AuthenticatedClient, MetadataAuthorizationError> {
+        let runtime = self.runtime();
+        if header_bytes(headers) > runtime.config.server.max_header_bytes {
             return Err(MetadataAuthorizationError::HeadersTooLarge);
         }
-        self.authenticator
-            .authorize(headers)
-            .map_err(|_| MetadataAuthorizationError::Unauthorized)
+        runtime
+            .authenticator
+            .authorize_role(headers, false, required_role)
+            .map_err(|error| match error {
+                AuthError::Forbidden => MetadataAuthorizationError::Forbidden,
+                AuthError::Missing | AuthError::Invalid => MetadataAuthorizationError::Unauthorized,
+            })
     }
 
-    /// Virtual model identifiers exposed to OpenAI-compatible clients.
+    /// Zero-clone role gate for control/admin/readiness endpoints that do not need client metadata.
+    pub(super) fn check_role(
+        &self,
+        headers: &HeaderMap,
+        required_role: ClientRole,
+    ) -> Result<(), MetadataAuthorizationError> {
+        let runtime = self.runtime();
+        if header_bytes(headers) > runtime.config.server.max_header_bytes {
+            return Err(MetadataAuthorizationError::HeadersTooLarge);
+        }
+        runtime
+            .authenticator
+            .authorize_role_ref(headers, false, required_role)
+            .map(|_| ())
+            .map_err(|error| match error {
+                AuthError::Forbidden => MetadataAuthorizationError::Forbidden,
+                AuthError::Missing | AuthError::Invalid => MetadataAuthorizationError::Unauthorized,
+            })
+    }
+
     pub fn model_ids(&self) -> Vec<String> {
-        self.model_ids.clone()
+        self.runtime().model_ids.clone()
     }
 
-    /// Return a readiness snapshot, reusing a recent one when it is fresh.
-    ///
-    /// `/health/ready` and `/health` are unauthenticated by contract, and a
-    /// readiness pass spawns `codex doctor` and sends credentialed `/models`
-    /// probes. Without this an anonymous caller on the default `0.0.0.0` bind
-    /// can amplify one cheap request into a subprocess spawn and a set of
-    /// outbound requests, as fast as it can issue them.
     pub async fn cached_readiness(&self) -> FabricReadiness {
-        // The guard is held across the probe, and the TTL re-checked after
-        // acquiring it, so concurrent callers coalesce onto one pass instead of
-        // each running their own. Dropping the lock first would leave the
-        // amplification this cache exists to prevent: N simultaneous requests
-        // would still produce N `codex doctor` spawns and N probe sets.
-        // `Member::refresh_health` uses the same shape.
         let mut cached = self.readiness_cache.lock().await;
         if let Some(readiness) = fresh_readiness_snapshot(cached.as_ref(), Instant::now()) {
             return readiness;
@@ -291,19 +354,20 @@ where
         readiness
     }
 
-    /// Probe all configured local pools and providers concurrently.
     pub async fn readiness(&self) -> FabricReadiness {
-        let probes = self
+        let runtime = self.runtime();
+        let probes = runtime
             .reachable_pools
             .iter()
             .filter_map(|name| {
-                self.config
+                runtime
+                    .config
                     .local_pools
                     .get(name)
                     .map(|pool_config| (name, pool_config))
             })
             .map(|(name, pool_config)| {
-                let pool = self.pools.get(name).cloned();
+                let pool = runtime.pools.get(name).cloned();
                 let name = name.clone();
                 let enabled = pool_config.enabled;
                 async move {
@@ -320,31 +384,59 @@ where
             });
         FabricReadiness {
             pools: join_all(probes).await.into_iter().collect(),
-            providers: self.providers.readiness(&self.reachable_providers).await,
+            providers: runtime
+                .providers
+                .readiness(&runtime.reachable_providers)
+                .await,
+            quota_stale: self.any_quota_stale(&runtime),
         }
     }
 
-    /// Render bounded Prometheus exposition for the v3 runtime.
     pub fn metrics_text(&self) -> String {
-        self.metrics.render(&self.config)
+        let runtime = self.runtime();
+        runtime.metrics.render(&runtime.config, &self.store)
     }
 
-    fn preflight(
+    fn preflight<'a>(
         &self,
+        runtime: &'a LiveRuntime,
         headers: &HeaderMap,
-    ) -> Result<(String, OwnedSemaphorePermit), Box<Response<Body>>> {
+        accept_x_api_key: bool,
+    ) -> Result<(String, &'a AuthenticatedClient, OwnedSemaphorePermit), Box<Response<Body>>> {
         let request_id = Uuid::new_v4().to_string();
-        if let Err(error) = self.authorize_metadata(headers) {
-            return Err(Box::new(metadata_authorization_error(error, &request_id)));
+        if header_bytes(headers) > runtime.config.server.max_header_bytes {
+            return Err(Box::new(metadata_authorization_error(
+                MetadataAuthorizationError::HeadersTooLarge,
+                &request_id,
+            )));
         }
-        if !self.rate_limiter.allow() {
+        let client = match runtime.authenticator.authorize_role_ref(
+            headers,
+            accept_x_api_key,
+            ClientRole::Inference,
+        ) {
+            Ok(client) => client,
+            Err(AuthError::Forbidden) => {
+                return Err(Box::new(metadata_authorization_error(
+                    MetadataAuthorizationError::Forbidden,
+                    &request_id,
+                )));
+            }
+            Err(AuthError::Missing | AuthError::Invalid) => {
+                return Err(Box::new(metadata_authorization_error(
+                    MetadataAuthorizationError::Unauthorized,
+                    &request_id,
+                )));
+            }
+        };
+        if !runtime.rate_limiters.allow(&client.name) {
             return Err(Box::new(rate_limit_response(
-                "authenticated request rate limit exceeded",
+                "authenticated client request rate limit exceeded",
                 "rate_limit_exceeded",
                 &request_id,
             )));
         }
-        let permit = match Arc::clone(&self.inbound_permits).try_acquire_owned() {
+        let permit = match Arc::clone(&runtime.inbound_permits).try_acquire_owned() {
             Ok(permit) => permit,
             Err(_) => {
                 return Err(Box::new(rate_limit_response(
@@ -354,16 +446,20 @@ where
                 )));
             }
         };
-        Ok((request_id, permit))
+        Ok((request_id, client, permit))
     }
 
-    async fn handle_authorized_chat(
+    async fn handle_authorized_inference(
         &self,
+        runtime: &LiveRuntime,
+        client: &AuthenticatedClient,
         headers: &HeaderMap,
         bytes: Bytes,
+        protocol: InboundProtocol,
         request_id: &str,
     ) -> Response<Body> {
-        let request = match GatewayRequest::parse(&bytes) {
+        let started_at = Instant::now();
+        let request = match GatewayRequest::parse_for_protocol(&bytes, protocol) {
             Ok(request) => request,
             Err(error) => {
                 return error_response(
@@ -387,24 +483,50 @@ where
                 );
             }
         };
-        let plan = match self
-            .config
-            .route_plan(request.model(), privacy == PrivacyDirective::LocalOnly)
-        {
+        let directives = match RequestDirectives::from_headers(headers) {
+            Ok(directives) => directives,
+            Err(error) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    &error.to_string(),
+                    "invalid_request_error",
+                    "invalid_request_directive",
+                    request_id,
+                );
+            }
+        };
+
+        let resolved_route = runtime.config.resolve_route_name(request.model());
+        if !client.allows_route(resolved_route) {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                "client credential is not permitted to use this virtual route",
+                "permission_error",
+                "route_not_allowed",
+                request_id,
+            );
+        }
+
+        let effective_local_only =
+            client.force_local_only || privacy == PrivacyDirective::LocalOnly;
+        let plan = match runtime.config.route_plan_with_exclusions(
+            request.model(),
+            effective_local_only,
+            &directives.exclude_targets,
+        ) {
             Ok(plan) => plan,
             Err(error) => return route_error(error, request_id),
         };
-        self.dispatch_route(&request, &plan, request_id).await
-    }
-}
 
-fn fresh_readiness_snapshot(
-    cached: Option<&(Instant, FabricReadiness)>,
-    now: Instant,
-) -> Option<FabricReadiness> {
-    cached
-        .filter(|(probed_at, _)| now.saturating_duration_since(*probed_at) < READINESS_SNAPSHOT_TTL)
-        .map(|(_, readiness)| readiness.clone())
+        let ctx = DispatchContext {
+            client,
+            directives: &directives,
+            request_id,
+            started_at,
+            skip_implicit_lease: false,
+        };
+        self.dispatch_route(runtime, &request, &plan, &ctx).await
+    }
 }
 
 impl FabricGatewayService<FabricTransport> {
@@ -415,134 +537,59 @@ impl FabricGatewayService<FabricTransport> {
     where
         E: Environment + Send + Sync + 'static,
     {
-        // Strix health, slot, and token probes, Strix inference, and every
-        // cloud provider share one pooled rustls client and its TLS session
-        // cache. Credentials are still applied per request.
-        let client = build_http_client().map_err(FabricTransportError::HttpClient)?;
-        let transport = FabricTransport::with_client(client.clone());
-        Self::with_client(config, environment, transport, client)
+        Self::from_config_with_reload(config, environment, None)
+    }
+
+    pub fn from_config_path<E>(
+        config: FabricConfig,
+        environment: E,
+        config_path: PathBuf,
+        dotenv_path: PathBuf,
+    ) -> Result<Self, FabricGatewayServiceBuildError>
+    where
+        E: Environment + Send + Sync + 'static,
+    {
+        Self::from_config_with_reload(
+            config,
+            environment,
+            Some(ReloadSource {
+                config_path,
+                dotenv_path,
+            }),
+        )
+    }
+
+    fn from_config_with_reload<E>(
+        config: FabricConfig,
+        environment: E,
+        reload_source: Option<ReloadSource>,
+    ) -> Result<Self, FabricGatewayServiceBuildError>
+    where
+        E: Environment + Send + Sync + 'static,
+    {
+        let provider_client = build_http_client().map_err(FabricTransportError::HttpClient)?;
+        let local_client = build_local_http_client(
+            config.local_ip_policy(),
+            config.server.local_ca_cert_path.as_deref().map(Path::new),
+        )?;
+        let store = StateStore::open_configured(&config.server.state_db)?;
+        let transport =
+            FabricTransport::with_clients(local_client.clone(), provider_client.clone());
+        Self::with_clients_and_store(
+            config,
+            environment,
+            transport,
+            local_client,
+            provider_client,
+            store,
+            reload_source,
+        )
     }
 }
 
-/// Why a bounded request body could not be read.
-///
-/// A client that disconnects mid-body and a client that sends more than the
-/// configured limit are different operator problems, and answering both with
-/// 413 tells the first one to shrink a request it never finished sending.
-enum BodyReadError {
-    TooLarge,
-    Incomplete,
-    Timeout,
-}
-
-async fn read_bounded_body_before_deadline(
-    body: Body,
-    limit: usize,
-    deadline: Duration,
-) -> Result<Bytes, BodyReadError> {
-    tokio::time::timeout(deadline, read_bounded_body(body, limit))
-        .await
-        .map_err(|_| BodyReadError::Timeout)?
-}
-
-fn body_read_error_response(error: BodyReadError, request_id: &str) -> Response<Body> {
-    let (status, message, code) = match error {
-        BodyReadError::TooLarge => (
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "request body exceeds the configured size limit",
-            "request_too_large",
-        ),
-        BodyReadError::Incomplete => (
-            StatusCode::BAD_REQUEST,
-            "the request body could not be read to completion",
-            "request_body_incomplete",
-        ),
-        BodyReadError::Timeout => (
-            StatusCode::REQUEST_TIMEOUT,
-            "the request body was not received before the configured deadline",
-            "request_body_timeout",
-        ),
-    };
-    error_response(status, message, "invalid_request_error", code, request_id)
-}
-
-/// Bound data before copying, retaining zero-copy reads for a single chunk.
-async fn read_bounded_body(body: Body, limit: usize) -> Result<Bytes, BodyReadError> {
-    let mut stream = body.into_data_stream();
-    let Some(first) = stream.next().await else {
-        return Ok(Bytes::new());
-    };
-    let first = first.map_err(|_| BodyReadError::Incomplete)?;
-    if first.len() > limit {
-        return Err(BodyReadError::TooLarge);
-    }
-
-    let Some(second) = stream.next().await else {
-        return Ok(first);
-    };
-    let second = second.map_err(|_| BodyReadError::Incomplete)?;
-    let initial_len = first.len().saturating_add(second.len());
-    if initial_len > limit {
-        return Err(BodyReadError::TooLarge);
-    }
-
-    let mut buffer = BytesMut::with_capacity(initial_len);
-    buffer.extend_from_slice(&first);
-    buffer.extend_from_slice(&second);
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| BodyReadError::Incomplete)?;
-        if buffer.len().saturating_add(chunk.len()) > limit {
-            return Err(BodyReadError::TooLarge);
-        }
-        buffer.extend_from_slice(&chunk);
-    }
-    Ok(buffer.freeze())
-}
-
-#[cfg(test)]
-mod body_boundary_tests {
-    use super::*;
-    use std::convert::Infallible;
-
-    #[tokio::test]
-    async fn body_limit_is_independent_of_fragmentation() {
-        for chunks in [vec!["abcd"], vec!["ab", "cd"], vec!["ab", "c", "d"]] {
-            for limit in [3, 4, 5] {
-                let stream = futures_util::stream::iter(
-                    chunks
-                        .iter()
-                        .map(|chunk| Ok::<_, Infallible>(Bytes::from_static(chunk.as_bytes())))
-                        .collect::<Vec<_>>(),
-                );
-                let result = read_bounded_body(Body::from_stream(stream), limit).await;
-                match result {
-                    Ok(bytes) => {
-                        assert!(limit >= 4, "oversize body accepted");
-                        assert_eq!(bytes, "abcd");
-                    }
-                    Err(BodyReadError::TooLarge) => assert_eq!(limit, 3),
-                    Err(_) => panic!("unexpected body read failure"),
-                }
-            }
-        }
-    }
-}
-
-/// V3 runtime construction failures detected before binding the listener.
-#[derive(Debug, Error)]
-pub enum FabricGatewayServiceBuildError {
-    #[error("environment variable `{name}` required by `{field}` is missing or empty")]
-    MissingEnvironmentVariable { field: String, name: String },
-    #[error("credential referenced by `{field}` must use visible ASCII without whitespace")]
-    InvalidCredential { field: String },
-    #[error("could not build local pool `{pool}`: {source}")]
-    Pool {
-        pool: String,
-        #[source]
-        source: LlamaCppPoolBuildError,
-    },
-    #[error(transparent)]
-    ProviderRegistry(#[from] ProviderRegistryBuildError),
-    #[error(transparent)]
-    Transport(#[from] FabricTransportError),
+pub(super) fn restart_required_fields_changed(
+    prev: &super::FabricServerConfig,
+    next: &super::FabricServerConfig,
+) -> bool {
+    prev.host != next.host || prev.port != next.port || prev.state_db != next.state_db
 }

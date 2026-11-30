@@ -190,10 +190,10 @@ async fn provider_credential_rejection_falls_forward_when_the_route_opts_in() {
     set_provider_endpoint(&mut config, "zai", endpoint.clone());
     set_provider_endpoint(&mut config, "openrouter", endpoint);
     let route = config.routes.get_mut("cloud-sota").expect("cloud route");
-    route.steps = vec![
+    route.set_ordered_targets(vec![
         RouteTarget::Provider("zai".to_string()),
         RouteTarget::Provider("openrouter".to_string()),
-    ];
+    ]);
     route.fallback_on.insert(FallbackTrigger::Unauthenticated);
     let service = service_from_config(
         config,

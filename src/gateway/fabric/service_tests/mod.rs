@@ -94,7 +94,9 @@ fn set_provider_endpoint(config: &mut FabricConfig, provider: &str, endpoint: Ur
                 credential: credential.clone(),
             };
         }
-        ProviderRuntimeConfig::CodexCli { .. } => panic!("{provider} is not an HTTP provider"),
+        ProviderRuntimeConfig::CodexCli { .. } | ProviderRuntimeConfig::ExternalManaged => {
+            panic!("{provider} is not an HTTP provider")
+        }
     }
 }
 
@@ -113,7 +115,7 @@ fn single_provider_offline_config(provider: &str) -> FabricConfig {
         .routes
         .get_mut("cloud-sota")
         .expect("cloud route")
-        .steps = vec![RouteTarget::Provider(provider.to_string())];
+        .set_ordered_targets(vec![RouteTarget::Provider(provider.to_string())]);
     config
 }
 
@@ -125,7 +127,7 @@ fn single_provider_config(server: &MockServer, provider: &str) -> FabricConfig {
         .routes
         .get_mut("cloud-sota")
         .expect("cloud route")
-        .steps = vec![RouteTarget::Provider(provider.to_string())];
+        .set_ordered_targets(vec![RouteTarget::Provider(provider.to_string())]);
     config
 }
 

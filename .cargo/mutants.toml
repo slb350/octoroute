@@ -7,4 +7,4 @@ profile = "mutants"
 # `tests/source_hygiene.rs` checks static layout and cfg conventions and cannot
 # catch runtime mutants; skipping it avoids compiling and linking an extra
 # integration binary on every mutant.
-additional_cargo_args = ["--lib", "--bins", "--test", "gateway_v3", "--test", "main_process"]
+additional_cargo_args = ["--lib", "--bins", "--test", "gateway_v3", "--test", "gateway_v4_control", "--test", "gateway_v4_routing", "--test", "main_process"]

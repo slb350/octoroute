@@ -31,6 +31,22 @@ pub(super) fn reject_unsupported_request_fields(
     {
         return Err(AnthropicAdapterError::Incompatible("request feature"));
     }
+    if let Some(stream_options) = source
+        .get("stream_options")
+        .filter(|value| !value.is_null())
+    {
+        let options = stream_options
+            .as_object()
+            .ok_or(AnthropicAdapterError::Incompatible("stream_options"))?;
+        reject_unknown_keys(options, &["include_usage"], "stream_options field")?;
+        if options
+            .get("include_usage")
+            .filter(|value| !value.is_null())
+            .is_some_and(|value| !value.is_boolean())
+        {
+            return Err(AnthropicAdapterError::Incompatible("stream_options"));
+        }
+    }
     reject_unknown_keys(source, &MAPPED_OPEN_AI_FIELDS, "request feature")
 }
 
@@ -65,13 +81,14 @@ pub(super) fn reject_unknown_keys(
 ///
 /// Adding a field here is a claim that `build_request` reads it, or that
 /// dropping it cannot change what the caller receives.
-const MAPPED_OPEN_AI_FIELDS: [&str; 16] = [
+const MAPPED_OPEN_AI_FIELDS: [&str; 17] = [
     // Translated into the Anthropic request.
     "model",
     "messages",
     "max_tokens",
     "max_completion_tokens",
     "stream",
+    "stream_options",
     "stop",
     "tools",
     "tool_choice",

@@ -145,7 +145,7 @@ async fn first_byte_deadline_covers_the_response_header_wait() {
         &client,
         request,
         UpstreamDeadlines::new(60_000, Some(20)),
-        permit,
+        super::transport::PermitGuard::new(permit),
     )
     .await;
     assert!(matches!(
@@ -235,10 +235,15 @@ async fn translated_anthropic_error_code(status: u16) -> String {
         .acquire_owned()
         .await
         .expect("permit");
-    let response = prepare_anthropic_for_test(response, "k3", false, permit)
-        .await
-        .expect("translated error")
-        .into_response();
+    let response = prepare_anthropic_for_test(
+        response,
+        "k3",
+        false,
+        super::transport::PermitGuard::new(permit),
+    )
+    .await
+    .expect("translated error")
+    .into_response();
     let body = to_bytes(response.into_body(), 1024 * 1024)
         .await
         .expect("error body");
@@ -377,4 +382,47 @@ async fn a_multi_megabyte_response_is_within_the_translation_bound() {
         read_bounded(response, 64 * 1024).await,
         Err(FabricTransportError::ProviderResponseTooLarge)
     ));
+}
+
+#[tokio::test]
+async fn translated_anthropic_error_preserves_safe_headers_without_duplicating_content_type() {
+    let body = serde_json::to_vec(&json!({
+        "type": "error",
+        "error": {"type": "rate_limit_error", "message": "slow down"}
+    }))
+    .expect("fixture JSON");
+    let response: reqwest::Response = axum::http::Response::builder()
+        .status(429)
+        .header("content-type", "text/plain")
+        .header("retry-after", "42")
+        .body(body)
+        .expect("fixture response")
+        .into();
+    let permit = Arc::new(Semaphore::new(1))
+        .acquire_owned()
+        .await
+        .expect("permit");
+    let prepared = prepare_anthropic_for_test(
+        response,
+        "k3",
+        false,
+        super::transport::PermitGuard::new(permit),
+    )
+    .await
+    .expect("translated error");
+    assert_eq!(
+        prepared
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok()),
+        Some("42")
+    );
+    assert_eq!(prepared.headers().get_all("content-type").iter().count(), 1);
+    assert_eq!(
+        prepared
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json")
+    );
 }

@@ -1,4 +1,4 @@
-//! Shared HTTP limits, error bodies, and response hardening for the v3 runtime.
+//! Shared HTTP limits, per-client rate limiting, error bodies, and response hardening.
 
 use axum::{
     Json,
@@ -12,6 +12,7 @@ use axum::{
 use futures_core::Stream;
 use serde::Serialize;
 use std::{
+    collections::BTreeMap,
     pin::Pin,
     sync::Mutex,
     task::{Context, Poll},
@@ -23,13 +24,12 @@ use uuid::Uuid;
 pub(super) const REQUEST_ID_HEADER: &str = "x-request-id";
 pub(super) const OCTOROUTE_REQUEST_ID_HEADER: &str = "x-octoroute-request-id";
 
-/// Authentication and header-bound failures for protected metadata routes.
+/// Authentication, authorization, and header-bound failures for protected routes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MetadataAuthorizationError {
-    /// Aggregate header bytes exceed the configured limit.
     HeadersTooLarge,
-    /// Bearer authentication failed.
     Unauthorized,
+    Forbidden,
 }
 
 pub(super) fn header_bytes(headers: &HeaderMap) -> usize {
@@ -66,22 +66,7 @@ impl Stream for GuardedResponseBody {
     }
 }
 
-/// Process-global fixed-window request limiter.
-///
-/// The semantics are deliberately coarse, and worth stating exactly:
-///
-/// - It is **one counter for the whole gateway**, not one per caller. Every
-///   client authenticates with the same configured bearer, so Octoroute has no
-///   client identity to key a bucket on; the limit is a bound on total inbound
-///   work, and one busy caller can consume the whole window and make every
-///   other caller wait for it.
-/// - The window is **fixed, not sliding**: the counter resets 60s after the
-///   window opened. A caller that spends the limit at the end of one window and
-///   again at the start of the next sends up to twice the limit within a single
-///   60-second span.
-///
-/// Neither is a bug to route around here: per-caller fairness needs per-caller
-/// credentials, which the configuration does not have.
+/// Fixed-window request limiter.
 pub(super) struct FixedWindowRateLimiter {
     limit: u32,
     state: Mutex<RateWindow>,
@@ -104,10 +89,6 @@ impl FixedWindowRateLimiter {
     }
 
     pub(super) fn allow(&self) -> bool {
-        // Recover rather than panic: the guarded state is two plain counters, a
-        // poisoned lock leaves them consistent, and panicking here would turn
-        // one unrelated panic into a failure of every subsequent request. The
-        // metrics registry already recovers for the same reason.
         let mut state = self
             .state
             .lock()
@@ -122,6 +103,27 @@ impl FixedWindowRateLimiter {
             state.requests += 1;
             true
         }
+    }
+}
+
+/// Per-client fixed-window rate limiters keyed by validated client name.
+pub(super) struct ClientRateLimiters {
+    limiters: BTreeMap<String, FixedWindowRateLimiter>,
+}
+
+impl ClientRateLimiters {
+    pub(super) fn new(clients: &[(String, u32)]) -> Self {
+        let limiters = clients
+            .iter()
+            .map(|(name, rpm)| (name.clone(), FixedWindowRateLimiter::new(*rpm)))
+            .collect();
+        Self { limiters }
+    }
+
+    pub(super) fn allow(&self, client_name: &str) -> bool {
+        self.limiters
+            .get(client_name)
+            .is_some_and(FixedWindowRateLimiter::allow)
     }
 }
 
@@ -141,6 +143,12 @@ pub(super) fn metadata_authorization_error(
             "bearer authentication failed",
             "authentication_error",
             "authentication_error",
+        ),
+        MetadataAuthorizationError::Forbidden => (
+            StatusCode::FORBIDDEN,
+            "credential role is not permitted for this operation",
+            "permission_error",
+            "insufficient_role",
         ),
     };
     let mut response = error_response(status, message, error_type, code, request_id);
@@ -204,13 +212,6 @@ pub(super) fn rate_limit_response(message: &str, code: &str, request_id: &str) -
     response
 }
 
-/// Set one gateway-owned response header, or set nothing at all.
-///
-/// Every value here comes from validated configuration or a generated id, so an
-/// invalid one is unreachable today. It is unreachable by validator discipline
-/// alone, though, and a looser validator later would turn this into a panic on
-/// the request path. Dropping the header degrades a diagnostic; panicking loses
-/// the response.
 pub(super) fn insert_header(headers: &mut HeaderMap, name: &'static str, value: &str) {
     match HeaderValue::from_str(value) {
         Ok(value) => {
@@ -328,9 +329,6 @@ mod tests {
         );
     }
 
-    /// A header value that cannot be represented must cost the header, not the
-    /// response. The values are validated upstream today, so this pins the
-    /// behaviour a future looser validator would otherwise turn into a panic.
     #[test]
     fn an_invalid_header_value_is_dropped_rather_than_panicking() {
         let mut headers = HeaderMap::new();
@@ -341,13 +339,14 @@ mod tests {
         assert_eq!(headers.get(REQUEST_ID_HEADER).expect("header"), "request-1");
     }
 
-    /// The window is fixed and process-global: the limit applies to the gateway
-    /// as a whole and resets only when the window rolls over.
     #[test]
-    fn the_window_bounds_total_requests_until_it_rolls_over() {
-        let limiter = FixedWindowRateLimiter::new(2);
-        assert!(limiter.allow());
-        assert!(limiter.allow());
-        assert!(!limiter.allow());
+    fn per_client_rate_limiters_isolate_clients() {
+        let limiters = ClientRateLimiters::new(&[("a".to_string(), 1), ("b".to_string(), 2)]);
+        assert!(limiters.allow("a"));
+        assert!(!limiters.allow("a"));
+        assert!(limiters.allow("b"));
+        assert!(limiters.allow("b"));
+        assert!(!limiters.allow("b"));
+        assert!(!limiters.allow("unknown"));
     }
 }

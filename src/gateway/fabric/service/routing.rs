@@ -1,52 +1,50 @@
-//! Route execution: walk the plan's steps and stop at the first commitment.
+//! Tiered route execution, strict session pinning, target ordering, and governing rejections.
 
 use super::responses::{
-    decorate_local, decorate_provider, fallback_trigger, local_credential_rejected,
-    pool_state_error, provider_credential_rejected, provider_fallback_trigger,
-    provider_request_error, provider_response_outcome, provider_state_error,
+    fallback_trigger, pool_state_error, provider_fallback_trigger, provider_state_error,
 };
-use super::{FabricGatewayService, FabricUpstreamTransport};
-use crate::gateway::fabric::http_support::error_response;
-use crate::gateway::fabric::metrics::{
-    ProviderResponseOutcome, fallback_trigger_label, pool_state_label,
+use super::{FabricGatewayService, FabricUpstreamTransport, LiveRuntime};
+use crate::gateway::{
+    auth::AuthenticatedClient,
+    fabric::{
+        PinPolicy, PoolAdmissionState, ProviderAdmissionState, RoutePlan, RouteTarget,
+        TierStrategy,
+        http_support::error_response,
+        metrics::{fallback_trigger_label, pool_state_label},
+        policy::RequestDirectives,
+        quota::evaluate_provider_decision,
+        state::{LeaseMode, LeaseRecord, RebindLeaseTarget},
+        time_util::now_epoch_secs,
+    },
+    request::GatewayRequest,
 };
-use crate::gateway::fabric::{
-    FallbackTrigger, PoolAdmissionOutcome, PoolAdmissionState, ProviderAdmissionOutcome,
-    ProviderAdmissionState, RoutePlan, RouteTarget, provider::is_upstream_credential_rejection,
-};
-use crate::gateway::request::GatewayRequest;
 use axum::{
     body::Body,
     http::{Response, StatusCode},
 };
-use std::time::Instant;
+use std::{collections::BTreeMap, time::Instant};
 
-/// How a route step refused at admission.
-///
-/// A route that runs out of steps has collected one of these per step it
-/// reached, and only one can be committed. Neither "first" nor "last" is the
-/// answer: the executor keeps the most significant rejection, with the first
-/// seen retained within a tier.
 #[derive(Debug, Clone, Copy)]
-enum StepRejection {
+pub(super) enum StepRejection {
     Pool(PoolAdmissionState),
-    Provider(ProviderAdmissionState),
+    Provider {
+        state: ProviderAdmissionState,
+        reset_at: Option<i64>,
+    },
 }
 
-/// An operator's credential is missing, expired, or refused.
 const OPERATOR_CREDENTIAL: u8 = 0;
-/// The caller can fix the request; retrying it unchanged never succeeds.
 const CLIENT_TERMINAL: u8 = 1;
-/// Capacity or health: the same request may well succeed later.
 const CAPACITY: u8 = 2;
-/// An admission state that should not have reached the executor at all.
 const INCONSISTENT: u8 = 3;
 
 impl StepRejection {
-    fn into_response(self, request_id: &str) -> Response<Body> {
+    fn into_response(self, request_id: &str, now_secs: i64) -> Response<Body> {
         match self {
             Self::Pool(state) => pool_state_error(state, request_id),
-            Self::Provider(state) => provider_state_error(state, request_id),
+            Self::Provider { state, reset_at } => {
+                provider_state_error(state, request_id, reset_at, now_secs)
+            }
         }
     }
 
@@ -57,7 +55,6 @@ impl StepRejection {
         }
     }
 
-    /// Significance, lowest first.
     fn rank(self) -> u8 {
         match self {
             Self::Pool(state) => match state {
@@ -71,30 +68,34 @@ impl StepRejection {
                 | PoolAdmissionState::Busy => CAPACITY,
                 PoolAdmissionState::Ready => INCONSISTENT,
             },
-            Self::Provider(state) => match state {
+            Self::Provider { state, .. } => match state {
                 ProviderAdmissionState::Unauthenticated => OPERATOR_CREDENTIAL,
                 ProviderAdmissionState::Incompatible => CLIENT_TERMINAL,
                 ProviderAdmissionState::Disabled
                 | ProviderAdmissionState::Unavailable
-                | ProviderAdmissionState::Busy => CAPACITY,
+                | ProviderAdmissionState::Busy
+                | ProviderAdmissionState::BudgetExhausted
+                | ProviderAdmissionState::RateLimited => CAPACITY,
                 ProviderAdmissionState::Ready => INCONSISTENT,
             },
         }
     }
 }
 
-/// What one route step decided.
-///
-/// `FallForward` is the only way to reach the next step, so every path that
-/// does not commit a response to the client is visible as one variant here
-/// rather than as a `continue` buried several levels down. It carries the
-/// admission rejection that caused it, when there was one, so a later terminal
-/// error can name the rejection that governed the route.
-enum StepOutcome {
+pub(super) enum StepOutcome {
     Committed(Box<Response<Body>>),
     FallForward(Option<StepRejection>),
-    /// Admission refused and the route may not spill: the executor renders it.
     Rejected(StepRejection),
+}
+
+/// Request execution context passed into route dispatch.
+#[derive(Clone, Copy)]
+pub(super) struct DispatchContext<'a> {
+    pub(super) client: &'a AuthenticatedClient,
+    pub(super) directives: &'a RequestDirectives,
+    pub(super) request_id: &'a str,
+    pub(super) started_at: Instant,
+    pub(super) skip_implicit_lease: bool,
 }
 
 impl<T> FabricGatewayService<T>
@@ -103,28 +104,230 @@ where
 {
     pub(super) async fn dispatch_route(
         &self,
+        runtime: &LiveRuntime,
         request: &GatewayRequest,
         plan: &RoutePlan,
-        request_id: &str,
+        ctx: &DispatchContext<'_>,
     ) -> Response<Body> {
-        // Steps that fall forward still carry a rejection, and the terminal
-        // error reports the most significant one the route collected rather
-        // than the first or the last. See `StepRejection::governing`.
+        let now = now_epoch_secs();
+        if let Some(session_id) = ctx.directives.session_id.as_deref()
+            && let Ok(Some(lease)) = self.store.get_lease(session_id)
+            && lease.is_active(now)
+        {
+            return self
+                .dispatch_pinned_lease(runtime, request, plan, &lease, ctx, now)
+                .await;
+        }
+        if plan.require_lease {
+            return error_response(
+                StatusCode::CONFLICT,
+                "this route requires an active lease acquired via POST /v1/leases",
+                "invalid_request_error",
+                "lease_required",
+                ctx.request_id,
+            );
+        }
+
+        let ordered_steps = self.order_plan_targets(runtime, plan, now);
+        self.walk_steps(runtime, request, plan, &ordered_steps, ctx, None, now)
+            .await
+    }
+
+    async fn dispatch_pinned_lease(
+        &self,
+        runtime: &LiveRuntime,
+        request: &GatewayRequest,
+        plan: &RoutePlan,
+        lease: &LeaseRecord,
+        ctx: &DispatchContext<'_>,
+        now: i64,
+    ) -> Response<Body> {
+        if lease.mode == LeaseMode::Native {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "this lease is bound to an external_managed native CLI target and cannot be proxied",
+                "invalid_request_error",
+                "native_lease_cannot_proxy",
+                ctx.request_id,
+            );
+        }
+        if lease.route != plan.model {
+            return error_response(
+                StatusCode::CONFLICT,
+                "session lease is bound to a different virtual route",
+                "invalid_request_error",
+                "session_route_mismatch",
+                ctx.request_id,
+            );
+        }
+
+        let ttl_secs = i64::try_from(runtime.config.server.default_lease_ttl_s).unwrap_or(1_800);
+        let next_expires_at = now.saturating_add(ttl_secs.max(1));
+        if lease.last_activity_at != now || lease.expires_at != next_expires_at {
+            let _ = self.store.touch_lease(&lease.lease_id, now, ttl_secs);
+        }
+
+        match lease.target_kind.as_str() {
+            "pool" => {
+                let allow_replica = plan.pin_policy == PinPolicy::SameModelReplica;
+                let allow_escalation = plan.pin_policy == PinPolicy::AllowContextEscalation;
+                let outcome = self
+                    .local_step(
+                        runtime,
+                        request,
+                        plan,
+                        &lease.target_name,
+                        false,
+                        ctx,
+                        Some(lease),
+                        lease.member_name.as_deref(),
+                        allow_replica,
+                    )
+                    .await;
+                match outcome {
+                    StepOutcome::Committed(response) => {
+                        if allow_replica {
+                            let committed_member = response
+                                .headers()
+                                .get(super::MEMBER_HEADER)
+                                .and_then(|v| v.to_str().ok());
+                            if committed_member != lease.member_name.as_deref() {
+                                let _ = self.rebind_from_response_headers(
+                                    runtime,
+                                    &lease.lease_id,
+                                    &response,
+                                    now,
+                                );
+                            }
+                        }
+                        *response
+                    }
+                    StepOutcome::Rejected(StepRejection::Pool(
+                        PoolAdmissionState::ContextOverflow,
+                    )) if allow_escalation => {
+                        let remaining: Vec<RouteTarget> = self
+                            .order_plan_targets(runtime, plan, now)
+                            .into_iter()
+                            .skip_while(|t| {
+                                !matches!(t, RouteTarget::LocalPool(p) if p == &lease.target_name)
+                            })
+                            .skip(1)
+                            .collect();
+                        if remaining.is_empty() {
+                            return pool_state_error(
+                                PoolAdmissionState::ContextOverflow,
+                                ctx.request_id,
+                            );
+                        }
+                        self.walk_steps(
+                            runtime,
+                            request,
+                            plan,
+                            &remaining,
+                            ctx,
+                            Some(&lease.lease_id),
+                            now,
+                        )
+                        .await
+                    }
+                    StepOutcome::Rejected(rejection) => {
+                        rejection.into_response(ctx.request_id, now)
+                    }
+                    StepOutcome::FallForward(Some(rejection)) => {
+                        rejection.into_response(ctx.request_id, now)
+                    }
+                    StepOutcome::FallForward(None) => error_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "pinned local session target failed before commitment",
+                        "upstream_error",
+                        "session_target_unavailable",
+                        ctx.request_id,
+                    ),
+                }
+            }
+            "provider" => {
+                let outcome = self
+                    .provider_step(
+                        runtime,
+                        request,
+                        plan,
+                        &lease.target_name,
+                        false,
+                        ctx,
+                        Some(lease),
+                        now,
+                    )
+                    .await;
+                match outcome {
+                    StepOutcome::Committed(response) => *response,
+                    StepOutcome::Rejected(rejection) => {
+                        rejection.into_response(ctx.request_id, now)
+                    }
+                    StepOutcome::FallForward(Some(rejection)) => {
+                        rejection.into_response(ctx.request_id, now)
+                    }
+                    StepOutcome::FallForward(None) => error_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "pinned provider target failed before commitment",
+                        "upstream_error",
+                        "session_target_unavailable",
+                        ctx.request_id,
+                    ),
+                }
+            }
+            _ => error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "persisted lease contains an invalid target kind",
+                "upstream_error",
+                "invalid_lease_state",
+                ctx.request_id,
+            ),
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "walking ordered route steps threads runtime, plan, caller context, and optional lease rebind"
+    )]
+    async fn walk_steps(
+        &self,
+        runtime: &LiveRuntime,
+        request: &GatewayRequest,
+        plan: &RoutePlan,
+        steps: &[RouteTarget],
+        ctx: &DispatchContext<'_>,
+        rebind_lease_id: Option<&str>,
+        now: i64,
+    ) -> Response<Body> {
+        let step_ctx = DispatchContext {
+            skip_implicit_lease: rebind_lease_id.is_some(),
+            ..*ctx
+        };
         let mut governing: Option<StepRejection> = None;
-        for (index, step) in plan.steps.iter().enumerate() {
-            let has_more = index + 1 < plan.steps.len();
+        for (index, step) in steps.iter().enumerate() {
+            let has_more = index + 1 < steps.len();
             let outcome = match step {
                 RouteTarget::LocalPool(pool) => {
-                    self.local_step(request, plan, pool, has_more, request_id)
-                        .await
+                    self.local_step(
+                        runtime, request, plan, pool, has_more, &step_ctx, None, None, false,
+                    )
+                    .await
                 }
                 RouteTarget::Provider(provider) => {
-                    self.provider_step(request, plan, provider, has_more, request_id)
-                        .await
+                    self.provider_step(
+                        runtime, request, plan, provider, has_more, &step_ctx, None, now,
+                    )
+                    .await
                 }
             };
             match outcome {
-                StepOutcome::Committed(response) => return *response,
+                StepOutcome::Committed(response) => {
+                    if let Some(lease_id) = rebind_lease_id {
+                        let _ =
+                            self.rebind_from_response_headers(runtime, lease_id, &response, now);
+                    }
+                    return *response;
+                }
                 StepOutcome::FallForward(rejection) => {
                     if let Some(rejection) = rejection {
                         governing = Some(StepRejection::governing(governing, rejection));
@@ -132,9 +335,13 @@ where
                 }
                 StepOutcome::Rejected(rejection) => {
                     return StepRejection::governing(governing, rejection)
-                        .into_response(request_id);
+                        .into_response(ctx.request_id, now);
                 }
             }
+        }
+
+        if let Some(rejection) = governing {
+            return rejection.into_response(ctx.request_id, now);
         }
 
         error_response(
@@ -142,380 +349,216 @@ where
             "no eligible route target is available",
             "upstream_error",
             "no_eligible_target",
-            request_id,
+            ctx.request_id,
         )
     }
 
-    /// Admit and dispatch one local pool step.
-    async fn local_step(
+    fn rebind_from_response_headers(
         &self,
-        request: &GatewayRequest,
-        plan: &RoutePlan,
-        pool_name: &str,
-        has_more: bool,
-        request_id: &str,
-    ) -> StepOutcome {
-        // Restarted per step. One observation is the admission work for one
-        // destination - health, slot, and token-count probes, credential
-        // resolution, body construction - up to the moment its lease is held or
-        // the step is refused. A rejected step does that same probe work, so it
-        // is recorded too: a histogram that covered admissions only would go
-        // quiet during the outage an operator is trying to read.
-        let routing_started = Instant::now();
-        let admission = match self.pools.get(pool_name) {
-            Some(pool) => pool.try_admit(request).await,
-            None => Ok(PoolAdmissionOutcome::Rejected(PoolAdmissionState::Disabled)),
+        runtime: &LiveRuntime,
+        lease_id: &str,
+        response: &Response<Body>,
+        now: i64,
+    ) -> Result<(), ()> {
+        let target = response
+            .headers()
+            .get(super::TARGET_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .ok_or(())?;
+        let (kind, name) = target.split_once(':').ok_or(())?;
+        let member = response
+            .headers()
+            .get(super::MEMBER_HEADER)
+            .and_then(|v| v.to_str().ok());
+        let (model, revision, group) = match kind {
+            "pool" => {
+                let pool = runtime.config.local_pools.get(name).ok_or(())?;
+                let group = member.and_then(|m| {
+                    pool.members
+                        .iter()
+                        .find(|cfg| cfg.name == m)
+                        .and_then(|cfg| cfg.resource_group.as_deref())
+                });
+                (
+                    pool.model.as_str(),
+                    Some(pool.model_revision.as_str()),
+                    group,
+                )
+            }
+            "provider" => {
+                let prov = runtime.config.providers.get(name).ok_or(())?;
+                (prov.model.as_str(), None, None)
+            }
+            _ => return Err(()),
         };
-        self.metrics
-            .record_routing_latency(routing_started.elapsed());
-        let outcome = match admission {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                return commit(error_response(
-                    StatusCode::BAD_REQUEST,
-                    &error.to_string(),
-                    "invalid_request_error",
-                    "invalid_token_budget",
-                    request_id,
-                ));
-            }
-        };
-
-        let lease = match outcome {
-            PoolAdmissionOutcome::Admitted(lease) => lease,
-            PoolAdmissionOutcome::Rejected(state) => {
-                self.metrics.record_pool_rejected(pool_name, state);
-                let rejection = StepRejection::Pool(state);
-                if let Some(trigger) = fallback_trigger(state)
-                    .filter(|trigger| plan.may_fall_forward(has_more, *trigger))
-                {
-                    self.metrics.record_pool_fallback(pool_name, trigger);
-                    tracing::warn!(
-                        request_id,
-                        route = plan.model.as_str(),
-                        pool = pool_name,
-                        state = pool_state_label(state),
-                        trigger = fallback_trigger_label(trigger),
-                        "v3 local pool rejected the request; spilling to the next route step"
-                    );
-                    return StepOutcome::FallForward(Some(rejection));
-                }
-                tracing::info!(
-                    request_id,
-                    route = plan.model.as_str(),
-                    pool = pool_name,
-                    state = pool_state_label(state),
-                    "v3 local route could not be admitted"
-                );
-                return StepOutcome::Rejected(rejection);
-            }
-        };
-
-        self.metrics.record_pool_admitted(pool_name);
-        let pool = lease.pool().to_string();
-        let member = lease.member().to_string();
-        let revision = lease.model_revision().to_string();
-
-        match self.transport.local(*lease).await {
-            Ok(response)
-                if is_upstream_credential_rejection(response.status())
-                    && plan.may_fall_forward(has_more, FallbackTrigger::Unauthenticated) =>
-            {
-                self.metrics
-                    .record_pool_fallback(pool_name, FallbackTrigger::Unauthenticated);
-                tracing::warn!(
-                    request_id,
-                    route = plan.model.as_str(),
-                    pool,
-                    member,
-                    status = response.status().as_u16(),
-                    "v3 local target rejected the gateway credential; trying next route step"
-                );
-                drop(response);
-                StepOutcome::FallForward(None)
-            }
-            Ok(response) if is_upstream_credential_rejection(response.status()) => {
-                tracing::warn!(
-                    request_id,
-                    route = plan.model.as_str(),
-                    pool,
-                    member,
-                    status = response.status().as_u16(),
-                    "v3 local target rejected the gateway credential"
-                );
-                drop(response);
-                commit(local_credential_rejected(request_id))
-            }
-            Ok(response)
-                if response.status() == StatusCode::TOO_MANY_REQUESTS
-                    && plan.may_fall_forward(has_more, FallbackTrigger::RateLimited) =>
-            {
-                // A member can serve 429 from its own queue bound, and the
-                // trigger the provider path honours means the same thing here.
-                self.metrics
-                    .record_pool_fallback(pool_name, FallbackTrigger::RateLimited);
-                tracing::warn!(
-                    request_id,
-                    route = plan.model.as_str(),
-                    pool,
-                    member,
-                    "v3 local target rate limited before commitment; trying next route step"
-                );
-                drop(response);
-                StepOutcome::FallForward(None)
-            }
-            Ok(response)
-                if response.status().is_server_error()
-                    && plan.may_fall_forward(has_more, FallbackTrigger::PrecommitFailure) =>
-            {
-                // A member that admits and then fails is still local capacity
-                // spilling to the next step, and the pool fallback counter is
-                // the only place that shows it.
-                self.metrics
-                    .record_pool_fallback(pool_name, FallbackTrigger::PrecommitFailure);
-                tracing::warn!(
-                    request_id,
-                    route = plan.model.as_str(),
-                    pool,
-                    member,
-                    status = response.status().as_u16(),
-                    "v3 local target failed before commitment; trying next route step"
-                );
-                drop(response);
-                StepOutcome::FallForward(None)
-            }
-            Ok(response) => commit(decorate_local(
-                response, plan, &pool, &member, &revision, request_id,
-            )),
-            Err(error) if plan.may_fall_forward(has_more, FallbackTrigger::PrecommitFailure) => {
-                self.metrics
-                    .record_pool_fallback(pool_name, FallbackTrigger::PrecommitFailure);
-                tracing::warn!(
-                    request_id,
-                    route = plan.model.as_str(),
-                    pool,
-                    member,
-                    %error,
-                    "v3 local transport failed before commitment; trying next route step"
-                );
-                StepOutcome::FallForward(None)
-            }
-            Err(error) => {
-                tracing::warn!(
-                    request_id,
-                    route = plan.model.as_str(),
-                    pool,
-                    member,
-                    %error,
-                    "v3 local transport failed before commitment"
-                );
-                commit(error_response(
-                    StatusCode::BAD_GATEWAY,
-                    "local upstream failed before response commitment",
-                    "upstream_error",
-                    "local_upstream_error",
-                    request_id,
-                ))
-            }
-        }
+        let _ = self.store.rebind_lease_target(&RebindLeaseTarget {
+            lease_id,
+            target_kind: kind,
+            target_name: name,
+            member_name: member,
+            resource_group: group,
+            model,
+            model_revision: revision,
+            now_secs: now,
+        });
+        Ok(())
     }
 
-    /// Admit and dispatch one provider step.
-    async fn provider_step(
+    /// Order targets within each tier using the tier's deterministic strategy.
+    pub(super) fn order_plan_targets(
         &self,
-        request: &GatewayRequest,
+        runtime: &LiveRuntime,
         plan: &RoutePlan,
-        provider_name: &str,
-        has_more: bool,
-        request_id: &str,
-    ) -> StepOutcome {
-        let routing_started = Instant::now();
-        let admission = self
-            .providers
-            .try_admit(provider_name, request, plan.default_reasoning_effort)
-            .await;
-        self.metrics
-            .record_routing_latency(routing_started.elapsed());
-        let outcome = match admission {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                // A translation failure is a gateway fault with no upstream
-                // call behind it, so it is recorded as an admission rejection
-                // rather than left out of the metrics entirely.
-                if !error.is_client_error() {
-                    self.metrics
-                        .record_rejected(provider_name, ProviderAdmissionState::Incompatible);
-                }
-                return commit(provider_request_error(&error, request_id));
-            }
-        };
+        now: i64,
+    ) -> Vec<RouteTarget> {
+        // Fast path: skip all SQLite/cache queries when no tier requires dynamic ordering.
+        if !plan.tiers.iter().any(tier_needs_dynamic_order) {
+            return plan.flattened_targets();
+        }
 
-        let lease = match outcome {
-            ProviderAdmissionOutcome::Admitted(lease) => lease,
-            ProviderAdmissionOutcome::Rejected(state) => {
-                self.metrics.record_rejected(provider_name, state);
-                let rejection = StepRejection::Provider(state);
-                if let Some(trigger) = provider_fallback_trigger(state)
-                    .filter(|trigger| plan.may_fall_forward(has_more, *trigger))
-                {
-                    self.metrics.record_fallback(provider_name, trigger);
-                    tracing::warn!(
-                        request_id,
-                        route = plan.model.as_str(),
-                        provider = provider_name,
-                        trigger = fallback_trigger_label(trigger),
-                        "v3 provider rejected the request; spilling to the next route step"
-                    );
-                    return StepOutcome::FallForward(Some(rejection));
+        let active_lanes = self.store.active_lease_counts(now).unwrap_or_default();
+        let scores: BTreeMap<&str, (f64, f64)> = self.store.with_control_cache(|cache| {
+            let mut map = BTreeMap::new();
+            for tier in &plan.tiers {
+                if !tier_needs_dynamic_order(tier) {
+                    continue;
                 }
-                tracing::info!(
-                    request_id,
-                    route = plan.model.as_str(),
-                    provider = provider_name,
-                    state = ?state,
-                    "v3 provider route could not be admitted"
-                );
-                return StepOutcome::Rejected(rejection);
+                for target in &tier.targets {
+                    if let RouteTarget::Provider(name) = target
+                        && !map.contains_key(name.as_str())
+                        && let Some(cfg) = runtime.config.providers.get(name)
+                    {
+                        let status = evaluate_provider_decision(
+                            cfg,
+                            cache.quota_windows(name),
+                            cache.active_provider_cooldown(name, now),
+                            cache.active_override(name, now),
+                            now,
+                        );
+                        map.insert(
+                            name.as_str(),
+                            (status.min_headroom_pct, status.soonest_reset_score),
+                        );
+                    }
+                }
             }
-        };
+            map
+        });
 
-        let provider = lease.provider().to_string();
-        let model = lease.model().to_string();
-        self.metrics.record_admitted(&provider);
+        let mut ordered = Vec::new();
+        for tier in &plan.tiers {
+            if !tier_needs_dynamic_order(tier) {
+                ordered.extend(tier.targets.iter().cloned());
+                continue;
+            }
+            // Precompute sort keys once per target (`O(N)`) instead of formatting inside the comparator.
+            let mut keyed: Vec<(f64, f64, usize, usize, RouteTarget)> = tier
+                .targets
+                .iter()
+                .enumerate()
+                .map(|(index, target)| {
+                    let (headroom, urgency) = match target {
+                        RouteTarget::Provider(name) => {
+                            scores.get(name.as_str()).copied().unwrap_or((100.0, 100.0))
+                        }
+                        RouteTarget::LocalPool(_) => (100.0, 100.0),
+                    };
+                    let lanes = active_lanes.get(&target.key()).copied().unwrap_or(0);
+                    (headroom, urgency, lanes, index, target.clone())
+                })
+                .collect();
+            match tier.strategy {
+                TierStrategy::Ordered => {}
+                TierStrategy::MostHeadroom => {
+                    keyed.sort_by(|a, b| {
+                        b.0.total_cmp(&a.0)
+                            .then_with(|| a.2.cmp(&b.2))
+                            .then_with(|| a.3.cmp(&b.3))
+                    });
+                }
+                TierStrategy::SoonestResetHeadroom => {
+                    keyed.sort_by(|a, b| {
+                        b.1.total_cmp(&a.1)
+                            .then_with(|| a.2.cmp(&b.2))
+                            .then_with(|| a.3.cmp(&b.3))
+                    });
+                }
+                TierStrategy::LeastLanes => {
+                    keyed.sort_by(|a, b| {
+                        a.2.cmp(&b.2)
+                            .then_with(|| b.0.total_cmp(&a.0))
+                            .then_with(|| a.3.cmp(&b.3))
+                    });
+                }
+            }
+            ordered.extend(keyed.into_iter().map(|(_, _, _, _, target)| target));
+        }
+        ordered
+    }
 
-        match self.transport.provider(*lease).await {
-            Ok(response)
-                if response.status() == StatusCode::TOO_MANY_REQUESTS
-                    && plan.may_fall_forward(has_more, FallbackTrigger::RateLimited) =>
-            {
-                self.metrics
-                    .record_response(&provider, ProviderResponseOutcome::RateLimited);
-                self.metrics
-                    .record_fallback(&provider, FallbackTrigger::RateLimited);
-                // Deliberately no `record_dispatch_failure`: a 429 is the
-                // provider throttling this caller, not evidence that the cached
-                // readiness answer is stale. Invalidating it would send another
-                // `/models` probe to a provider that just asked for less load.
-                tracing::warn!(
-                    request_id,
-                    route = plan.model.as_str(),
-                    provider,
-                    "provider rate limited before commitment; trying next route step"
-                );
-                drop(response);
-                StepOutcome::FallForward(None)
-            }
-            Ok(response)
-                if is_upstream_credential_rejection(response.status())
-                    && plan.may_fall_forward(has_more, FallbackTrigger::Unauthenticated) =>
-            {
-                // A credential the provider refuses is the same operator
-                // condition as one that could not be resolved at admission, so
-                // a route that opted into `unauthenticated` gets it honoured at
-                // both points.
-                let status = response.status();
-                self.metrics
-                    .record_response(&provider, provider_response_outcome(status));
-                self.metrics
-                    .record_fallback(&provider, FallbackTrigger::Unauthenticated);
-                self.providers
-                    .record_dispatch_failure(&provider, Some(status))
-                    .await;
-                tracing::warn!(
-                    request_id,
-                    route = plan.model.as_str(),
-                    provider,
-                    status = status.as_u16(),
-                    "provider rejected the gateway credential; trying next route step"
-                );
-                drop(response);
-                StepOutcome::FallForward(None)
-            }
-            Ok(response)
-                if response.status().is_server_error()
-                    && plan.may_fall_forward(has_more, FallbackTrigger::PrecommitFailure) =>
-            {
-                let status = response.status();
-                self.metrics
-                    .record_response(&provider, ProviderResponseOutcome::ServerError);
-                self.metrics
-                    .record_fallback(&provider, FallbackTrigger::PrecommitFailure);
-                self.providers
-                    .record_dispatch_failure(&provider, Some(status))
-                    .await;
-                tracing::warn!(
-                    request_id,
-                    route = plan.model.as_str(),
-                    provider,
-                    status = status.as_u16(),
-                    "provider failed before commitment; trying next route step"
-                );
-                drop(response);
-                StepOutcome::FallForward(None)
-            }
-            Ok(response) => {
-                let status = response.status();
-                self.metrics
-                    .record_response(&provider, provider_response_outcome(status));
-                let credential_rejected = is_upstream_credential_rejection(status);
-                // A committed response can still prove cached readiness wrong.
-                if status.is_server_error() || credential_rejected {
-                    self.providers
-                        .record_dispatch_failure(&provider, Some(status))
-                        .await;
-                }
-                if credential_rejected {
-                    tracing::warn!(
-                        request_id,
-                        route = plan.model.as_str(),
-                        provider,
-                        status = status.as_u16(),
-                        "provider rejected the gateway credential"
-                    );
-                    drop(response);
-                    return commit(provider_credential_rejected(request_id));
-                }
-                commit(decorate_provider(
-                    response, plan, &provider, &model, request_id,
-                ))
-            }
-            Err(error) => {
-                self.metrics
-                    .record_response(&provider, ProviderResponseOutcome::TransportError);
-                self.providers
-                    .record_dispatch_failure(&provider, None)
-                    .await;
-                if plan.may_fall_forward(has_more, FallbackTrigger::PrecommitFailure) {
-                    self.metrics
-                        .record_fallback(&provider, FallbackTrigger::PrecommitFailure);
-                    tracing::warn!(
-                        request_id,
-                        route = plan.model.as_str(),
-                        provider,
-                        %error,
-                        "provider transport failed before commitment; trying next route step"
-                    );
-                    return StepOutcome::FallForward(None);
-                }
-                tracing::warn!(
-                    request_id,
-                    route = plan.model.as_str(),
-                    provider,
-                    %error,
-                    "provider transport failed before commitment"
-                );
-                commit(error_response(
-                    StatusCode::BAD_GATEWAY,
-                    "provider failed before response commitment",
-                    "upstream_error",
-                    "provider_upstream_error",
-                    request_id,
-                ))
-            }
+    pub(super) fn rollback_implicit_lease(&self, lease_id: &Option<String>) {
+        if let Some(id) = lease_id {
+            let _ = self.store.release_lease(id, now_epoch_secs(), None);
         }
     }
 }
 
-fn commit(response: Response<Body>) -> StepOutcome {
+pub(super) fn tier_needs_dynamic_order(tier: &crate::gateway::fabric::RouteTier) -> bool {
+    tier.strategy != TierStrategy::Ordered && tier.targets.len() > 1
+}
+
+pub(super) fn handle_pool_rejection(
+    runtime: &LiveRuntime,
+    plan: &RoutePlan,
+    pool_name: &str,
+    state: PoolAdmissionState,
+    has_more: bool,
+    request_id: &str,
+) -> StepOutcome {
+    let rejection = StepRejection::Pool(state);
+    if let Some(trigger) =
+        fallback_trigger(state).filter(|trigger| plan.may_fall_forward(has_more, *trigger))
+    {
+        runtime.metrics.record_pool_fallback(pool_name, trigger);
+        tracing::warn!(
+            request_id,
+            route = plan.model.as_str(),
+            pool = pool_name,
+            state = pool_state_label(state),
+            trigger = fallback_trigger_label(trigger),
+            "v4 local pool rejected the request; spilling to the next route step"
+        );
+        return StepOutcome::FallForward(Some(rejection));
+    }
+    StepOutcome::Rejected(rejection)
+}
+
+pub(super) fn handle_provider_rejection(
+    runtime: &LiveRuntime,
+    plan: &RoutePlan,
+    provider_name: &str,
+    state: ProviderAdmissionState,
+    reset_at: Option<i64>,
+    has_more: bool,
+    request_id: &str,
+) -> StepOutcome {
+    let rejection = StepRejection::Provider { state, reset_at };
+    if let Some(trigger) =
+        provider_fallback_trigger(state).filter(|trigger| plan.may_fall_forward(has_more, *trigger))
+    {
+        runtime.metrics.record_fallback(provider_name, trigger);
+        tracing::warn!(
+            request_id,
+            route = plan.model.as_str(),
+            provider = provider_name,
+            trigger = fallback_trigger_label(trigger),
+            "v4 provider rejected the request; spilling to the next route step"
+        );
+        return StepOutcome::FallForward(Some(rejection));
+    }
+    StepOutcome::Rejected(rejection)
+}
+
+pub(super) fn commit(response: Response<Body>) -> StepOutcome {
     StepOutcome::Committed(Box::new(response))
 }

@@ -6,11 +6,12 @@ base_url=${base_url%/}
 api_key=${OCTOROUTE_API_KEY:-}
 local_model=${OCTOROUTE_LOCAL_MODEL:-worker}
 provider_model=${OCTOROUTE_PROVIDER_MODEL:-}
+check_budget=${OCTOROUTE_CHECK_BUDGET:-no}
 timeout_seconds=${OCTOROUTE_CANARY_TIMEOUT_SECONDS:-300}
 curl_bin=${CURL_BIN:-curl}
 
 fail() {
-  printf 'v3 canary failed: %s\n' "$*" >&2
+  printf 'v4 canary failed: %s\n' "$*" >&2
   exit 1
 }
 
@@ -52,6 +53,15 @@ common=(
   --max-time "$timeout_seconds"
 )
 
+check_live() {
+  local body
+  body=$("$curl_bin" "${common[@]}" "$base_url/health/live") \
+    || fail 'liveness'
+  [[ "$body" == *'"config_version":4'* ]] \
+    || fail 'liveness did not report config_version 4'
+  printf 'ok: liveness (config_version 4)\n'
+}
+
 check_get() {
   local label=$1
   local path=$2
@@ -70,7 +80,7 @@ check_get() {
 chat_payload() {
   local model=$1
   local stream=$2
-  printf '{"model":"%s","messages":[{"role":"user","content":"Reply with exactly: octoroute-v3-canary"}],"stream":%s}' \
+  printf '{"model":"%s","messages":[{"role":"user","content":"Reply with exactly: octoroute-v4-canary"}],"stream":%s}' \
     "$model" "$stream"
 }
 
@@ -110,13 +120,16 @@ check_stream() {
   printf 'ok: %s\n' "$label"
 }
 
-check_get 'liveness' '/health/live' no
+check_live
 check_get 'cached active readiness' '/health/ready' no
 check_get 'virtual model listing' '/v1/models' yes
+if [[ "$check_budget" == yes ]]; then
+  check_get 'control-plane budget snapshot' '/v1/budget' yes
+fi
 check_chat 'local-only completion' "$local_model" local-only
 check_stream 'local-only SSE completion' "$local_model"
 if [[ -n "$provider_model" ]]; then
   check_chat 'explicit provider completion' "$provider_model" cloud
 fi
 
-printf 'v3 canary passed\n'
+printf 'v4 canary passed\n'

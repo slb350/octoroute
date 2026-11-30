@@ -512,7 +512,7 @@ fn request_debug_identifies_the_route_without_exposing_the_body() {
 
     assert_eq!(
         format!("{request:?}"),
-        "GatewayRequest { model: \"private-route\", body: \"[REDACTED]\" }"
+        "GatewayRequest { model: \"private-route\", protocol: ChatCompletions, body: \"[REDACTED]\" }"
     );
 }
 

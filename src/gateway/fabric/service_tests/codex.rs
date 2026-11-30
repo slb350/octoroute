@@ -172,10 +172,10 @@ async fn incompatible_codex_request_falls_forward_to_a_capable_provider() {
         .routes
         .get_mut("cloud-sota")
         .expect("cloud route")
-        .steps = vec![
-        RouteTarget::Provider("codex".to_string()),
-        RouteTarget::Provider("openrouter".to_string()),
-    ];
+        .set_ordered_targets(vec![
+            RouteTarget::Provider("codex".to_string()),
+            RouteTarget::Provider("openrouter".to_string()),
+        ]);
     let environment = TestEnvironment::default()
         .with("OCTOROUTE_API_KEY", "inbound-test-key")
         .with("OPENROUTER_API_KEY", "openrouter-test-key");
@@ -212,7 +212,7 @@ fn shipped_cloud_route_falls_forward_on_an_incompatible_first_step() {
     let config = example_config();
     let route = &config.routes["cloud-sota"];
     assert_eq!(
-        route.steps.first(),
+        route.all_targets().next(),
         Some(&RouteTarget::Provider("codex".to_string()))
     );
     assert!(route.fallback_on.contains(&FallbackTrigger::Incompatible));

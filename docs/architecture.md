@@ -1,161 +1,114 @@
 # Architecture
 
-Octoroute v3 separates a stable client contract from physical inference
-targets.
+Octoroute v4 separates a stable client & orchestrator contract from physical
+homelab and cloud inference targets, backed by an embedded SQLite WAL state
+store and atomic configuration reload.
 
 ```text
-OpenAI-compatible request
+Inference clients (/v1/chat/completions, /v1/messages, /v1/responses)
+Orchestrators & CLI (/v1/leases*, /v1/budget, /v1/usage, /v1/providers/*/quota)
+Operators (/v1/providers/*/override, /v1/admin/reload, SIGHUP, /metrics)
           |
-   authenticate + bound
+   scoped static auth + per-client RPM + inbound permit
           |
-    resolve virtual route
+   virtual route + privacy + exclusion directives + pinned lease lookup
           |
-  apply local-only privacy
-          |
-   ordered target executor
-      /             \
-local pool       provider registry
+   ordered tier planner (ordered | most_headroom | soonest_reset_headroom | least_lanes)
+      /               |                \
+local pools      provider registry     external_managed lanes
+(llama.cpp,      (OpenAI, Responses,   (native CLIs tracked in
+ Strata, oMLX,    Anthropic native &    SQLite leases, quotas,
+ resource_groups) translated, Codex)    and release usage)
 ```
 
-## Static configuration boundary
+## Static configuration boundary & live reload
 
-`FabricConfig` validates the complete document before startup:
+`FabricConfig` validates the complete `config_version = 4` document before
+binding the listener or applying an atomic reload (`SIGHUP` or
+`POST /v1/admin/reload`):
 
-- stable names and cross-references;
-- local-before-provider ordering;
+- stable names, scoped `[[server.clients]]`, and cross-references;
+- local tiers strictly before provider tiers;
 - reserved `auto` alias and non-repeating route targets;
-- route privacy versus target kinds;
-- URL, model, environment-name, credential-argv, context, concurrency, and
-  timeout bounds;
+- route privacy versus target kinds and client `force_local_only`;
+- URL, model, environment-name, credential-argv, quota-window/squeeze,
+  context, concurrency, queue, and timeout bounds;
 - exactly one credential source for each HTTP provider;
-- provider-kind-specific fields.
+- provider-kind-specific fields (`http`, `codex_cli`, `external_managed`).
 
-The parser denies unknown fields and omits source values from errors.
+The parser denies unknown fields and omits raw source values from errors.
+Atomic reload builds a fresh `LiveRuntime` and swaps it under an `RwLock` while
+preserving active SQLite leases, quotas, cooldowns, overrides, usage rows, and
+in-flight streams.
 
-## Request boundary
+## Persistent SQLite state (`state/`)
 
-`GatewayRequest` retains the parsed OpenAI object and rewrites only fields owned
-by the selected destination. It validates the minimum envelope and lazily
-infers features needed for local admission. Unknown or malformed local feature
-shapes become `incompatible`; they are never guessed safe.
+One embedded SQLite database in WAL mode (`server.state_db`, default
+`octoroute-state.sqlite`, or `:memory:` for tests) persists:
 
-Virtual routing is deterministic. Octoroute does not infer agent roles, git
-semantics, or task difficulty from prompt text. Clients such as OpenCode choose
-`worker` or `supervisor`; ordinary clients can use `auto`.
+- `leases`: explicit (`POST /v1/leases`) and implicit (`X-Octoroute-Session`)
+  pinned lanes with atomic per-target and per-resource-group concurrency checks;
+- `quota_snapshots`: multi-window observed subscription usage (`used_pct`,
+  `resets_at`, `source`, `observed_at`) from `quota.command` pollers or
+  `PUT /v1/providers/{name}/quota`;
+- `cooldowns`: reactive 429 cooldown windows (`Retry-After` /
+  `x-ratelimit-reset-*` or bounded exponential backoff);
+- `overrides`: TTL-bounded or `until_reset` admin drain/cap overrides;
+- `usage_events`: passive stream-tapped and lease-reported token totals
+  (never prompts or completion text), pruned by `server.usage_retention_days`.
 
-## Local pool runtime
+## Request boundary & multi-protocol data plane
 
-Each `LlamaCppPool` owns equivalent members. A member owns:
+`GatewayRequest` retains the parsed JSON object across three protocols:
 
-- a pool-scoped HTTP client handle;
-- resolved optional local credential;
-- health, slot, input-token, and chat URLs;
-- a concurrency semaphore;
-- a short bounded health cache.
+- `POST /v1/chat/completions`: OpenAI Chat Completions to local pools, OpenAI
+  HTTP, Anthropic (translated), or Codex CLI;
+- `POST /v1/messages`: native Anthropic Messages passthrough (accepts
+  `Authorization: Bearer` or `x-api-key`, preserves `cache_control` and
+  `thinking`, patches `model` and default `max_tokens`);
+- `POST /v1/responses`: native OpenAI Responses passthrough (patches `model`).
 
-Admission filters capabilities and context, then tries members by live load,
-configured priority, and rotating tie order. Health, slot availability, and
-exact input tokens are checked before a `PoolLease` is issued.
+Virtual routing is deterministic. Octoroute never classifies prompt text to
+choose a model or role; clients name a route and optional headers
+(`X-Octoroute-Privacy`, `X-Octoroute-Session`, `X-Octoroute-Job`,
+`X-Octoroute-Exclude-Targets`).
 
-The lease carries physical identity, destination request bytes, and its permit.
-The transport moves that permit into the response body stream, so capacity is
-released only when the body completes or is dropped.
+## Local pool runtime & shared resource groups
 
-## Provider registry
+Each `LlamaCppPool` owns equivalent local members sharing a dedicated local
+pooled HTTP client (`LocalDnsResolver` enforces private/loopback/link-local/ULA
+and configured `server.trusted_local_cidrs` at connect time, plus optional
+`server.local_ca_cert_path`).
 
-`ProviderRegistry` is keyed only by validated provider names. Construction does
-not read provider credentials or run commands.
+Local pools support four probe modes (`llama_cpp`, `strata`, `omlx`,
+`openai_compatible`) and three context admission modes (`exact`, `estimate`,
+`skip`). Members may join a shared `[[fabric.resource_groups]]` entry so
+co-located pools on one homelab GPU/UMA box share `max_in_flight`,
+`max_active_sessions`, and loaded-model affinity (`prefer_loaded_model`).
 
-An HTTP provider owns:
+Both local members and providers use a cancellation-safe `PrioritySemaphore`
+(`high > normal > low`) with optional bounded waiting (`queue_timeout_ms`,
+`max_queue_depth`; default `0` = fail-fast).
 
-- normalized protocol-specific request and models URLs;
-- isolated lazy credential source;
-- an OpenAI-preserving or Anthropic-translating adapter;
-- timeout;
-- bounded cached readiness state;
-- concurrency semaphore.
+## Provider registry, quotas, and pinning
 
-Provider preference is represented only by route order. There is no separate
-provider priority that could disagree with the executable chain.
+`ProviderRegistry` manages three explicit variants (`Http`, `CodexCli`,
+`ExternalManaged`). Credentials remain lazy and isolated per request.
 
-Credential resolution occurs after the executor selects the provider and
-acquires its permit. The only other resolution path is an explicit readiness
-request after that provider's probe cache expires. Readiness is body-free,
-bounded, and coalesced per provider.
+Before provider admission, `evaluate_provider_budget` combines configured
+windows, declarative squeeze steps (`before_reset_hours`), active SQLite
+overrides, and active 429 cooldowns:
 
-The OpenAI adapter clones the schema-preserving body, patches the model, and
-applies configured defaults only when the caller omitted them. OpenRouter Auto is an explicit profile,
-so the behavior stays out of every other provider.
+- new admissions check `admit_cap_pct` (and `on_stale = "fail_closed"` if set);
+- active pinned sessions check `hard_cap_pct` (hysteresis lets in-flight jobs
+  finish cleanly while new work spills elsewhere);
+- `pin_policy = "strict"` (default) guarantees Turns 2..N never silently switch
+  provider/model; opt-in `same_model_replica` or `allow_context_escalation`
+  relax this only when explicitly configured on a route.
 
-The Anthropic adapter explicitly maps system/developer messages, alternating
-user/assistant text, tool definitions and history, sampling controls, output
-budget, and reasoning effort into Messages. It translates bounded non-streaming
-responses and incremental SSE back into OpenAI response, tool-call, reasoning,
-usage, finish-reason, and error shapes. Features without a verified mapping
-fail as `incompatible` before credential resolution or prompt disclosure.
+## Commitment point & passive usage tap
 
-The Codex provider is a separate command runtime. Admission serializes the
-OpenAI request as data for a stateless backend contract. Execution uses the
-official CLI with ChatGPT-managed login, a filtered environment, an empty
-temporary working directory, read-only sandboxing, ephemeral state, ignored
-user config/rules, and tools, apps, web, hooks, memories, and subagents
-disabled. A strict bounded JSONL lifecycle and output schema must validate
-before the response can commit.
-
-## Disclosure and fallback
-
-The executor first resolves the virtual route, then applies request-level
-privacy. `local-only` removes every provider step before any admission or
-credential operation.
-
-Configuration requires local steps before providers. Once a request is sent to
-a provider, no local target can appear later in the same chain.
-
-Every continuation is authorized by the route's closed `fallback_on` set.
-Target admission states map to `busy`, `unhealthy`, `context_overflow`, or
-`incompatible`; HTTP 429 maps only to `rate_limited`; transport and upstream
-server failures map only to `precommit_failure`.
-
-## Commitment point
-
-The production transport obtains response headers and buffers the first usable
-body chunk before returning a prepared response. Anthropic streaming buffers
-the first translated event; Anthropic non-streaming and Codex CLI execution
-validate their complete bounded result before commitment. Until then, the
-executor may drop the response and select another target when policy allows.
-After decoration and return to Axum, the target is committed.
-
-Safe upstream response headers are allowlisted. Request IDs, route identity,
-pool/member/provider names, and model revisions come from generated or validated
-bounded values.
-
-## Runtime HTTP controls
-
-Inbound processing applies these controls before route execution:
-
-1. aggregate header bound;
-2. constant-time bearer authentication;
-3. fixed-window authenticated request rate limit;
-4. inbound concurrency permit;
-5. bounded body read;
-6. minimum request validation.
-
-The inbound permit is also held by the response body stream.
-
-Authentication precedes the body read, so an oversized body from a caller with
-no valid credential is refused without being read.
-
-`requests_per_minute` is one counter for the whole process, not a quota per
-caller: every authenticated client draws on the same allowance, so one client at
-the limit blocks the rest. The window is fixed rather than sliding, which means
-a caller can issue up to twice the limit across a window boundary. Both are
-acceptable for a gateway fronting a known set of clients and are the reason the
-limit is not a substitute for per-tenant quota.
-
-## Adapter isolation
-
-OpenAI-compatible HTTP, Anthropic-compatible HTTP, and Codex CLI are explicit
-runtime variants, declared in configuration and never inferred from an endpoint
-or a prompt. Each adapter advertises only verified request features, uses its own
-authentication mechanism, and fails closed before disclosure when a request
-cannot be translated safely.
+Upstream headers and the first usable body chunk are buffered before commitment.
+Once committed, permits stay attached to the response body stream and a passive
+usage tap parses `usage` blocks from JSON or SSE `[DONE]` / `message_delta`
+events in memory without retaining prompt or response text.

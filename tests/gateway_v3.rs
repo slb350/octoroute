@@ -56,6 +56,7 @@ impl Environment for TestEnvironment {
 fn config(server: &MockServer) -> FabricConfig {
     let mut config =
         FabricConfig::from_toml(include_str!("../config.toml")).expect("repository config");
+    config.server.state_db = ":memory:".to_string();
     let workers = config.local_pools.get_mut("workers").expect("workers pool");
     workers.members.truncate(1);
     workers.members[0].base_url = Url::parse(&server.uri()).expect("mock URL");

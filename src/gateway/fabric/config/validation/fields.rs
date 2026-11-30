@@ -4,7 +4,10 @@ use super::{
     MAX_COMMAND_ARGUMENT_BYTES, MAX_COMMAND_ARGUMENTS, MAX_COMMAND_BYTES, MAX_ENV_NAME_BYTES,
     MAX_MODEL_BYTES,
 };
-use crate::gateway::fabric::FabricConfigError;
+use crate::gateway::fabric::{
+    FabricConfigError,
+    net_guard::{IpCidr, LocalIpPolicy},
+};
 use reqwest::Url;
 use std::net::IpAddr;
 
@@ -46,42 +49,98 @@ pub(super) fn validate_url(
     Ok(url)
 }
 
-/// Reject a local member that is not an explicit trusted IP address.
+/// Validate a local member URL against `policy`.
 ///
-/// `X-Octoroute-Privacy: local-only` promises the request does not leave the
-/// operator's trust boundary. Nothing else enforces that promise about a member
-/// address, so a member on a public address would satisfy `local-only` while
-/// sending prompts to the internet in plaintext.
-pub(super) fn validate_local_member_url(field: &str, url: &Url) -> Result<(), FabricConfigError> {
+/// IP literals are verified immediately at config load time against `policy`
+/// (rejecting public addresses and unconfigured CGNAT). Hostnames are accepted
+/// here and verified at **socket connect time** by `LocalDnsResolver`, so TLS
+/// SNI works for homelab hosts without allowing DNS rebinding to escape
+/// `local-only`.
+pub(super) fn validate_local_member_url(
+    field: &str,
+    url: &Url,
+    policy: &LocalIpPolicy,
+) -> Result<(), FabricConfigError> {
     let host = url
         .host_str()
         .ok_or_else(|| invalid(field, "must name a host"))?;
-    // A URL renders an IPv6 host bracketed; the address itself is inside.
     let literal = host
         .strip_prefix('[')
         .and_then(|host| host.strip_suffix(']'));
-    let trusted = match literal.unwrap_or(host).parse::<IpAddr>() {
-        Ok(IpAddr::V4(address)) => {
-            address.is_loopback() || address.is_private() || address.is_link_local()
+    if let Ok(ip) = literal.unwrap_or(host).parse::<IpAddr>() {
+        if !policy.is_trusted(ip) {
+            return Err(invalid(
+                field,
+                "IP literal falls outside the trusted local IP policy",
+            ));
         }
-        // Loopback, a unique local address (fc00::/7), or a link-local address
-        // (fe80::/10). Link-local is trusted in both families or in neither:
-        // 169.254/16 and fe80::/10 are the same class of address, unroutable
-        // past the local link, so a member on one is no more exposed than a
-        // member on the other.
-        Ok(IpAddr::V6(address)) => {
-            address.is_loopback() || address.is_unique_local() || address.is_unicast_link_local()
-        }
-        // A private-looking name is not a network boundary: DNS can resolve it
-        // to a public address after validation. Requiring an IP literal makes
-        // the destination that was validated the destination reqwest dials.
-        Err(_) => false,
-    };
-    if !trusted {
+        return Ok(());
+    }
+    // Syntactic safety check for hostnames; dial-time IP guard enforces locality.
+    if host.is_empty()
+        || host.len() > 253
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || !host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))
+    {
         return Err(invalid(
             field,
-            "must be an explicit loopback, private-range, or link-local IP address so \
-             `local-only` requests cannot leave the trusted network",
+            "must be a valid local IP address or hostname",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_cidr(field: &str, value: &str) -> Result<IpCidr, FabricConfigError> {
+    let cidr = value
+        .parse::<IpCidr>()
+        .map_err(|error| invalid(field, error.to_string()))?;
+    if cidr.prefix_len() == 0 {
+        return Err(invalid(
+            field,
+            "wildcard `/0` CIDR ranges are not permitted in trusted_local_cidrs",
+        ));
+    }
+    Ok(cidr)
+}
+
+pub(super) fn validate_relative_path(
+    field: &str,
+    value: &str,
+) -> Result<String, FabricConfigError> {
+    let trimmed = value.trim().trim_start_matches('/');
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed.contains("..")
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || !trimmed.bytes().all(|byte| byte.is_ascii_graphic())
+    {
+        return Err(invalid(
+            field,
+            "must be a relative URL path of at most 256 visible ASCII bytes without `..`, `?`, or `#`",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub(super) fn validate_percentage(field: &str, value: f64) -> Result<(), FabricConfigError> {
+    if !value.is_finite() || !(0.0..=100.0).contains(&value) {
+        return Err(invalid(
+            field,
+            "must be a finite percentage between 0 and 100",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_path_string(field: &str, value: &str) -> Result<(), FabricConfigError> {
+    if value.trim().is_empty() || value.len() > 4096 || value.chars().any(char::is_control) {
+        return Err(invalid(
+            field,
+            "must be a non-empty path of at most 4096 bytes without control characters",
         ));
     }
     Ok(())
@@ -90,13 +149,14 @@ pub(super) fn validate_local_member_url(field: &str, url: &Url) -> Result<(), Fa
 pub(crate) fn validate_name(field: &str, value: &str) -> Result<(), FabricConfigError> {
     validate_nonempty(field, value)?;
     if value.len() > 128
+        || matches!(value, "." | "..")
         || !value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
     {
         return Err(invalid(
             field,
-            "must use at most 128 ASCII letters, digits, dots, underscores, or hyphens",
+            "must use at most 128 ASCII letters, digits, dots, underscores, or hyphens (excluding `.` and `..`)",
         ));
     }
     Ok(())
@@ -104,11 +164,7 @@ pub(crate) fn validate_name(field: &str, value: &str) -> Result<(), FabricConfig
 
 pub(super) fn validate_revision(field: &str, value: &str) -> Result<(), FabricConfigError> {
     validate_nonempty(field, value)?;
-    if value.len() > 128
-        // `is_ascii_graphic` is 0x21..=0x7E, which already excludes every
-        // whitespace byte, so no separate whitespace test is needed.
-        || !value.bytes().all(|byte| byte.is_ascii_graphic())
-    {
+    if value.len() > 128 || !value.bytes().all(|byte| byte.is_ascii_graphic()) {
         return Err(invalid(
             field,
             "must use at most 128 visible ASCII bytes without whitespace",
@@ -127,11 +183,7 @@ pub(super) fn validate_nonempty(field: &str, value: &str) -> Result<(), FabricCo
 
 pub(super) fn validate_model(field: &str, value: &str) -> Result<(), FabricConfigError> {
     validate_nonempty(field, value)?;
-    if value.len() > MAX_MODEL_BYTES
-        // `is_ascii_graphic` is 0x21..=0x7E, which already excludes every
-        // whitespace byte, so no separate whitespace test is needed.
-        || !value.bytes().all(|byte| byte.is_ascii_graphic())
-    {
+    if value.len() > MAX_MODEL_BYTES || !value.bytes().all(|byte| byte.is_ascii_graphic()) {
         return Err(invalid(
             field,
             format!("must use at most {MAX_MODEL_BYTES} visible ASCII bytes without whitespace"),
@@ -140,11 +192,6 @@ pub(super) fn validate_model(field: &str, value: &str) -> Result<(), FabricConfi
     Ok(())
 }
 
-/// An environment variable name, bounded like every other identifier here.
-///
-/// The bound is not cosmetic: an unresolvable credential reports the variable
-/// name it looked for, so an unbounded name is unbounded text in a runtime
-/// error and a log line.
 pub(super) fn validate_env_name(field: &str, value: &str) -> Result<(), FabricConfigError> {
     validate_nonempty(field, value)?;
     let mut bytes = value.bytes();
@@ -188,10 +235,6 @@ pub(super) fn validate_command(field: &str, command: &[String]) -> Result<(), Fa
     Ok(())
 }
 
-/// A first-byte deadline, when set, must fit inside the total deadline.
-///
-/// Stated once: both local pools and providers carry the pair, and a rule split
-/// across two call sites is a rule that can be changed in one of them.
 pub(super) fn validate_first_byte_timeout(
     field: &str,
     timeout_ms: u64,
@@ -206,16 +249,7 @@ pub(super) fn validate_first_byte_timeout(
 }
 
 pub(super) fn validate_executable(field: &str, executable: &str) -> Result<(), FabricConfigError> {
-    if executable.trim().is_empty()
-        || executable.len() > 4096
-        || executable.chars().any(char::is_control)
-    {
-        return Err(invalid(
-            field,
-            "must be a non-empty path of at most 4096 bytes without control characters",
-        ));
-    }
-    Ok(())
+    validate_path_string(field, executable)
 }
 
 pub(super) fn validate_log_level(value: &str) -> Result<(), FabricConfigError> {
@@ -238,10 +272,6 @@ pub(crate) fn safe_parse_error(input: &str, error: toml::de::Error) -> FabricCon
 }
 
 pub(super) fn line_column(input: &str, byte_index: usize) -> (usize, usize) {
-    // The index comes from a TOML parser span. No span it produces today lands
-    // mid-character, but slicing on one panics, so the boundary is clamped
-    // rather than assumed: a startup panic is a worse diagnostic than an
-    // approximate column.
     let mut end = byte_index.min(input.len());
     while !input.is_char_boundary(end) {
         end -= 1;
@@ -273,6 +303,18 @@ pub(super) fn validate_u64_max(
     field: &str,
     value: u64,
     maximum: u64,
+) -> Result<(), FabricConfigError> {
+    if value <= maximum {
+        Ok(())
+    } else {
+        Err(invalid(field, format!("must be between 0 and {maximum}")))
+    }
+}
+
+pub(super) fn validate_usize_max(
+    field: &str,
+    value: usize,
+    maximum: usize,
 ) -> Result<(), FabricConfigError> {
     if value <= maximum {
         Ok(())

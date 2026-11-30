@@ -42,13 +42,20 @@ pub(super) fn translate_tools(
             .get("function")
             .and_then(Value::as_object)
             .ok_or(AnthropicAdapterError::Incompatible("tool function"))?;
-        // `strict` is the case that matters: dropping it relaxes a schema the
-        // caller asked to have enforced, and Anthropic has no equivalent knob.
+        // `strict: true` cannot be enforced by Anthropic and fails closed;
+        // explicit `strict: false` matches Anthropic's default non-strict behavior.
         reject_unknown_keys(
             function,
-            &["name", "description", "parameters"],
+            &["name", "description", "parameters", "strict"],
             "tool function field",
         )?;
+        if function
+            .get("strict")
+            .filter(|value| !value.is_null())
+            .is_some_and(|value| value.as_bool() != Some(false))
+        {
+            return Err(AnthropicAdapterError::Incompatible("tool function strict"));
+        }
         let name = function
             .get("name")
             .and_then(Value::as_str)

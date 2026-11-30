@@ -1,5 +1,5 @@
 [Unit]
-Description=Octoroute v3 inference fabric
+Description=Octoroute v4 inference fabric
 After=network-online.target
 Wants=network-online.target
 
@@ -10,11 +10,12 @@ Group=octoroute
 WorkingDirectory=/opt/octoroute
 Environment=CODEX_HOME=/var/lib/octoroute/codex
 ExecStart=/opt/octoroute/bin/octoroute --config /opt/octoroute/config.toml
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2
 NoNewPrivileges=true
 PrivateTmp=true
-StateDirectory=octoroute/codex
+StateDirectory=octoroute octoroute/codex
 StateDirectoryMode=0700
 ProtectSystem=strict
 ProtectHome=true

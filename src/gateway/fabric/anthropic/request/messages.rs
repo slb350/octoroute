@@ -24,8 +24,14 @@ use serde_json::{Value, json};
 /// assistant content this adapter cannot represent, and dropping it silently
 /// would erase a turn.
 const PLAIN_MESSAGE_FIELDS: [&str; 3] = ["role", "content", "name"];
-const ASSISTANT_MESSAGE_FIELDS: [&str; 5] =
-    ["role", "content", "tool_calls", "name", "annotations"];
+const ASSISTANT_MESSAGE_FIELDS: [&str; 6] = [
+    "role",
+    "content",
+    "tool_calls",
+    "name",
+    "annotations",
+    "reasoning_content",
+];
 const TOOL_MESSAGE_FIELDS: [&str; 4] = ["role", "content", "tool_call_id", "name"];
 
 /// `index` is the position of a call within `tool_calls`, which the array
@@ -195,9 +201,9 @@ fn content_blocks(content: Option<&Value>) -> Result<Vec<Value>, AnthropicAdapte
 
 fn tool_result_content(content: Option<&Value>) -> Result<Value, AnthropicAdapterError> {
     match content {
-        Some(Value::String(text)) if text.is_empty() => {
-            Err(AnthropicAdapterError::Incompatible("empty tool result"))
-        }
+        // Coding harnesses (e.g. `pi`) frequently return an empty string for a
+        // silent successful command (`rm`, `cargo fmt`); Anthropic accepts an
+        // empty string on `tool_result.content`.
         Some(Value::String(text)) => Ok(Value::String(text.clone())),
         Some(Value::Array(_)) => Ok(Value::Array(content_blocks(content)?)),
         _ => Err(AnthropicAdapterError::Incompatible("tool result")),

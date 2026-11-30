@@ -1,66 +1,58 @@
 # API reference
 
-Octoroute exposes an OpenAI-compatible v3 surface. Unless noted otherwise,
-protected endpoints require:
+Octoroute v4 exposes a multi-protocol inference data plane and a persistent
+capacity/quota control plane. Unless noted otherwise, protected endpoints
+require a scoped static credential from `[[server.clients]]`:
 
 ```http
-Authorization: Bearer <OCTOROUTE_API_KEY>
+Authorization: Bearer <CLIENT_API_KEY>
 ```
 
-## `POST /v1/chat/completions`
+On `POST /v1/messages`, Anthropic-native `x-api-key: <CLIENT_API_KEY>` is also
+accepted (if both headers are sent they must match).
 
-The body must be a JSON object with a bounded virtual `model` identifier and a
-non-empty `messages` array. `stream`, when present and non-null, must be a
-boolean. Model identifiers use 1-128 ASCII letters, digits, dots, underscores,
-or hyphens.
+## Data plane (`inference` role or higher)
 
-Octoroute parses only the fields needed for validation, local capability
-admission, token budgeting, and provider defaults. Unknown fields and message
-content remain intact in the gateway; local and generic OpenAI-compatible
-dispatch preserve them, while explicit Anthropic and Codex adapters translate
-only their documented compatible subset.
+### `POST /v1/chat/completions`
 
-`model` resolves as follows:
+OpenAI Chat Completions endpoint routed across local pools (llama.cpp, Strata,
+oMLX, generic OpenAI-compatible), OpenAI HTTP providers, Anthropic HTTP
+providers (translated), and one-shot `codex_cli` providers.
 
-- `auto` selects the configured default virtual route;
-- any other value must exactly name a configured route.
+### `POST /v1/messages`
 
-Optional request privacy:
+Native Anthropic Messages passthrough. Preserves `system` blocks,
+`cache_control`, `thinking`, and tool definitions verbatim, rewriting only
+`model` (and supplying configured `max_tokens` when omitted) before forwarding
+to `protocol = "anthropic"` providers.
 
-```http
-X-Octoroute-Privacy: local-only
-```
+### `POST /v1/responses`
 
-This header removes provider steps before dispatch. If no local target remains,
-the request fails without resolving a provider credential or sending prompt
-data outside the local network.
+Native OpenAI Responses passthrough. Rewrites `model` and forwards verbatim to
+`protocol = "open_ai_responses"` providers.
 
-### Local capability inference
+### Request directives
 
-Local admission recognizes chat, streaming, tools/tool history, structured
-output, image/audio/video input, and reasoning controls. Unknown or malformed
-message/content shapes fail closed as locally incompatible and can proceed only
-to a provider when both the route privacy and fallback policy allow it.
+All inference endpoints accept bounded control headers:
 
-The local output reservation reads `n_predict` first, then
-`max_completion_tokens`, then `max_tokens`. The body reaches llama.cpp
-unchanged, and llama.cpp lets an explicit `n_predict` override the value derived
-from `max_tokens`, so budgeting any other way would reserve one number while the
-member generates another. When none is present, the selected pool's
-`default_max_output_tokens` reserves output context. llama.cpp documents
-`n_predict: -1` as unlimited, which no context reservation can cover. An
-enabled local pool whose capabilities cover the request therefore rejects a
-negative `n_predict` with `400` (`invalid_token_budget`), and the route ends
-there instead of falling forward to a later provider step. A route that
-reaches no such pool never budgets `n_predict`. An OpenAI-compatible provider
-receives it unchanged, as it does any unknown field. The Anthropic adapter has
-no mapping for it and refuses the request as `incompatible`. `n_predict: 0`,
-which llama.cpp documents as evaluating the prompt without generating, is a
-real zero-token budget.
+| Header | Purpose |
+| --- | --- |
+| `X-Octoroute-Privacy: local-only` | Strip all cloud provider tiers before admission (400 on `cloud_only` routes) |
+| `X-Octoroute-Session: <id>` | Bind to an active lease from `POST /v1/leases`, or implicitly pin on Turn 1 |
+| `X-Octoroute-Job: <id>` | Tag passive SQLite token usage rows for per-job accounting |
+| `X-Octoroute-Exclude-Targets: <csv>` | Exclude `pool:<name>`, `provider:<name>`, or `<provider>` (e.g. no-self-review) |
+| `X-Octoroute-Exclude-Provider: <name>` | Shorthand single-provider exclusion |
+
+### Local capability & context admission
+
+Local `llama_cpp` pools reserve output tokens using `n_predict` first, then
+`max_completion_tokens`, then `max_tokens` (or `default_max_output_tokens`), and
+query `/v1/chat/completions/input_tokens` when `context_admission = "exact"`.
+Strata, oMLX, and generic local pools default to `context_admission = "estimate"`
+(conservative UTF-8 byte ratio) or `"skip"`. Negative `n_predict` is rejected
+with `400` (`invalid_token_budget`) on local pools.
 
 ### Success response headers
-
-Every routed response includes bounded route identity:
 
 | Header | Meaning |
 | --- | --- |
@@ -73,198 +65,149 @@ Every routed response includes bounded route identity:
 | `X-Octoroute-Member` | Local member, when local |
 | `X-Octoroute-Model-Revision` | Local model revision, when local |
 | `X-Octoroute-Provider` | Provider name, when cloud |
+| `X-Octoroute-Session` | Active pinned session/lease ID, when bound |
+| `X-Octoroute-Reset-At` | RFC 3339 UTC reset/cooldown expiry on 429 budget or cooldown rejections |
 | `X-Octoroute-Request-Id` | Gateway-generated UUID |
-| `X-Request-Id` | The same gateway UUID as `X-Octoroute-Request-Id`; an upstream `x-request-id` is never forwarded |
-
-Upstream identifiers still reach the client through the allowlisted
-`x-generation-id` and `openai-request-id` response headers when the upstream
-sends them.
-
-Local and OpenAI-compatible HTTP response bytes are forwarded opaquely after
-the first upstream body chunk is buffered. Anthropic Messages responses and
-SSE events are translated into OpenAI Chat Completions shapes. Codex CLI output
-is validated and returned as a non-streaming completion or a single completion
-chunk followed by `[DONE]`; the CLI adapter does not expose token-by-token
-streaming. Codex routes reject multi-choice requests before prompt disclosure.
+| `X-Request-Id` | Same gateway UUID (upstream `x-request-id` is never forwarded) |
 
 ### Errors
 
-Errors use the OpenAI-compatible envelope:
+Errors use the OpenAI-compatible envelope (`{"error":{"message","type","code"}}`):
+
+- `400`: invalid JSON, envelope, privacy/session/exclusion directive, route,
+  token budget, `local_incompatible`, `local_context_overflow`, or attempting to
+  proxy a `native` (`external_managed`) lease;
+- `401`: missing or invalid client credential;
+- `403`: insufficient client role or route outside `allowed_routes` (`route_not_allowed`);
+- `408`: authenticated request body exceeded `server.request_body_timeout_ms`;
+- `409`: `lease_required` (route sets `require_lease = true`), `duplicate_lease_id`,
+  or `session_route_mismatch`;
+- `413`: request body exceeded `server.max_request_bytes` (or 64 KiB on control routes);
+- `429`: inbound per-client RPM or concurrency limit, `provider_budget_exhausted`,
+  `provider_rate_limited`, or `no_budget_eligible_target` (with `Retry-After`
+  and `X-Octoroute-Reset-At` when known);
+- `431`: headers exceeded `server.max_header_bytes`;
+- `502`: pre-commit upstream failure or upstream credential rejection
+  (`local_credential_rejected`, `provider_credential_rejected`);
+- `503`: no eligible target available (`busy`, `unhealthy`, `disabled`,
+  `token_count_unavailable`, `unauthenticated`, `incompatible`).
+
+### `GET /v1/models`
+
+Authenticated (`inference`+). Returns `auto` plus every configured route
+permitted by the caller's `allowed_routes`.
+
+## Control plane (`orchestrator` role or higher)
+
+### `POST /v1/leases`
+
+Acquire a persistent pinned lane lease across proxied pools/providers and
+`external_managed` native CLIs. Accepts `route`, optional `privacy`,
+`exclude_targets`, `job_id`, `ttl_s` (10..86400), and `lease_id`. Returns `201`
+with the persisted lease (`mode: "proxy" | "native"`, `target`, `member`,
+`resource_group`, `model`, `expires_at`).
+
+### `GET /v1/leases` and `GET /v1/leases/{id}`
+
+List all active leases or inspect a specific lease including aggregated usage.
+
+### `POST /v1/leases/{id}/heartbeat`
+
+Extend an active lease's idle TTL (optional `{"ttl_s": ...}`).
+
+### `DELETE /v1/leases/{id}`
+
+Release a lease and optionally record final `outcome` and `usage`
+(`input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens` —
+used by `external_managed` harnesses such as `pi` Codex or Claude Code).
+
+### `GET /v1/budget`
+
+Unified live capacity & quota snapshot across `resource_groups` (in-flight,
+active sessions, warm `loaded_model`), `pools`, and `providers` (effective
+admit/hard caps after squeeze curves and overrides, headroom, staleness,
+cooldown expiry, and `available_for_new_lease` / `available_for_pinned_turn`).
+
+### `PUT /v1/providers/{name}/quota`
+
+Push observed multi-window quota readings:
 
 ```json
 {
-  "error": {
-    "message": "bounded operator-safe message",
-    "type": "invalid_request_error",
-    "code": "bounded_code"
-  }
-}
-```
-
-Representative statuses:
-
-- `400` for invalid JSON, envelope, privacy, route, or token budget, and when
-  the governing rejection is a local pool that cannot serve the request
-  (`local_incompatible`) or whose context window it exceeds
-  (`local_context_overflow`);
-- `401` for missing or invalid bearer authentication;
-- `408` when the request body does not arrive within
-  `server.request_body_timeout_ms`;
-- `413` for request bodies above the configured limit;
-- `429` for inbound rate or concurrency limits;
-- `431` for headers above the configured limit;
-- `502` for a selected upstream failure before commitment when fallback is not
-  allowed or no later step exists, and when a local member or provider rejects
-  Octoroute's own credential (`local_credential_rejected`,
-  `provider_credential_rejected`), so a client never mistakes an upstream `401`
-  for its own bearer failing;
-- `503` when no eligible target is available: disabled, busy, unhealthy, unable
-  to count input tokens, missing or refused its credential
-  (`local_unauthenticated`, `provider_unauthenticated`), or a provider without a
-  compatible adapter (`provider_incompatible`).
-
-When a route ends on an admission rejection, either because it ran out of
-steps or because a step refused for a trigger outside the route's
-`fallback_on`, the status and code come from the most significant admission
-rejection the route collected, not from the last step tried: a missing or
-refused operator credential outranks a request the caller must fix, which
-outranks capacity or health. Within one tier the first rejection wins.
-
-Other upstream statuses are committed responses and reach the client as the
-upstream sent them. OpenAI-compatible and local error bodies pass through
-unchanged; Anthropic error bodies are rebuilt into this envelope, keeping the
-upstream `error.message` (truncated to 2 KiB) and its `error.type` as
-`upstream_type`. Gateway-generated errors never include request bodies,
-credentials, or raw provider responses.
-
-## `GET /v1/models`
-
-Authenticated. Returns `auto` plus every configured virtual route:
-
-```json
-{
-  "object": "list",
-  "data": [
-    {"id": "auto", "object": "model", "created": 0, "owned_by": "octoroute"}
+  "windows": [
+    {"name": "weekly", "used_pct": 52.0, "resets_at": "2026-12-06T00:00:00Z"}
   ]
 }
 ```
 
-## `GET /health/live`
+### `GET /v1/usage`
 
-Unauthenticated process liveness:
+Query passive and lease-reported token aggregates from SQLite with optional
+query parameters `client`, `job_id`, `lease_id`, `target`, and RFC 3339 `since`.
 
-```json
-{"status":"ok","config_version":3}
-```
+## Admin plane (`admin` role)
 
-## `GET /health/ready` and `GET /health`
+### `PUT /v1/providers/{name}/override` and `DELETE /v1/providers/{name}/override`
 
-Unauthenticated aggregate readiness. Every caller receives the status code and
-an aggregate `status`:
+Set or clear a persisted runtime override (`drained`, `admit_cap_pct`,
+`hard_cap_pct`, `reason`) bounded by either `ttl_s` (1..604800) or
+`until_reset = true`.
 
-```json
-{"status":"ready","config_version":3}
-```
+### `POST /v1/admin/reload`
 
-The per-target breakdown names every configured pool and provider, so it is
-added only when the request carries the gateway bearer:
+Re-read and validate `config.toml` + optional `.env` and atomically swap the
+live runtime while preserving active SQLite state and in-flight streams.
 
-```json
-{
-  "status": "degraded",
-  "config_version": 3,
-  "pools": {"workers": "unavailable"},
-  "providers": {"openrouter": "ready"},
-  "provider_runtime": "complete"
-}
-```
+### `GET /metrics`
 
-The HTTP status is `200` when at least one pool or provider reports `ready`,
-otherwise `503`. The aggregate `status` is:
-
-- `ready`: at least one target is `ready` and every other is `ready`, `busy`,
-  or `disabled`;
-- `degraded`: at least one target is `ready` while another reports a value
-  other than `ready`, `busy`, or `disabled` - for example a dead local fleet
-  covered by billed cloud capacity;
-- `not_ready`: no target is ready, which includes a fleet where every target
-  is `busy`.
-
-Only targets that some route can reach are reported. The whole snapshot is
-cached for five seconds, so an anonymous caller cannot turn readiness requests
-into probes, credential commands, or Codex diagnostics at request rate.
-
-Pool values are `ready`, `disabled`, `busy`, `unavailable`,
-`token_count_unavailable`, or `unauthenticated`. A pool is checked member by
-member in selection order: cached health, a free `/slots` entry, and a small
-token-count request. It is `ready` as soon as one member passes all three.
-Otherwise it reports, in this order of precedence, `unauthenticated` if any
-member rejected Octoroute's credential, `busy` if any member was busy,
-`token_count_unavailable` if any member could not count tokens, and
-`unavailable` otherwise.
-
-Provider values are `ready`, `disabled`, `busy`, `unavailable`, or
-`unauthenticated` (with `incompatible` retained as a closed state). A provider
-with no free permit reports `busy` without probing. Enabled HTTP providers
-resolve their credential and issue a credential-bearing `GET` to the provider's
-derived `models` URL:
-
-- `2xx`, `405`, and `429` report `ready`: the endpoint answered;
-- `401`, `403`, and `407` report `unauthenticated` and discard the cached
-  credential; a credential that cannot be resolved at all also reports
-  `unauthenticated`;
-- `404` is ambiguous - a provider without a models listing, or a wrong base
-  path - so Octoroute sends one more `GET`, to the provider's inference URL
-  (`chat/completions`, or `messages` for the Anthropic protocol). A `401`,
-  `403`, or `407` there reports `unauthenticated`; another `404`, a `5xx`, or no
-  answer reports `unavailable`; any other status reports `ready`, meaning
-  reachable rather than authenticated;
-- every other status, including `400` and `5xx`, and a timeout or transport
-  failure report `unavailable`.
-
-Codex providers run bounded `codex doctor --json`. A CLI that is not logged in
-through ChatGPT, or whose diagnostic output does not match the contract, reports
-`unauthenticated`; a missing executable, a timeout, a non-zero exit, or another
-process failure reports `unavailable`.
-
-Provider results are cached per provider for `readiness_ttl_ms`, concurrent
-refreshes coalesce, and each refresh is bounded by `readiness_timeout_ms`. A
-dispatch that fails before commitment, or answers with a `5xx` or a credential
-rejection, discards that provider's cached result so the next pass probes
-again.
-
-Readiness sends no prompt or request body, but it can resolve provider
-credentials and execute the Codex diagnostic, so operators should restrict
-network access to this endpoint.
-
-## `GET /metrics`
-
-Authenticated Prometheus text exposition
-(`text/plain; version=0.0.4; charset=utf-8`) with these families:
+Admin-authenticated Prometheus text exposition
+(`text/plain; version=0.0.4; charset=utf-8`) with bounded label families:
 
 - `octoroute_fabric_runtime_info{config_version,provider_runtime}` gauge;
 - `octoroute_fabric_pool_enabled{pool}` and
   `octoroute_fabric_provider_enabled{provider}` gauges;
 - `octoroute_fabric_pool_admissions_total{pool,state}`;
-- `octoroute_fabric_pool_fallbacks_total{pool,trigger}`, the signal that local
-  capacity is spilling to the next route step;
+- `octoroute_fabric_pool_fallbacks_total{pool,trigger}`;
 - `octoroute_fabric_provider_admissions_total{provider,state}`;
 - `octoroute_fabric_provider_responses_total{provider,outcome}`;
 - `octoroute_fabric_provider_fallbacks_total{provider,trigger}`;
 - `octoroute_fabric_provider_probes_total{provider,state}`;
-- `octoroute_fabric_routing_duration_seconds` histogram: admission work for one
-  route step, excluding its upstream call, observed for rejected steps too;
-- `octoroute_fabric_unknown_upstream_types_total{adapter}`: upstream content
-  blocks, events, and deltas skipped as unrecognized.
+- `octoroute_fabric_routing_duration_seconds` histogram;
+- `octoroute_fabric_unknown_upstream_types_total{adapter}`;
+- `octoroute_fabric_tokens_total{target,kind}`;
+- `octoroute_fabric_provider_quota_used_pct{provider,window}` and
+  `octoroute_fabric_provider_quota_cap_pct{provider,window}` gauges;
+- `octoroute_fabric_provider_quota_stale{provider}` gauge;
+- `octoroute_fabric_provider_cooldown_active{provider}` gauge;
+- `octoroute_fabric_target_active_sessions{target}` gauge.
 
-Every configured pool or provider is rendered with every value of its closed
-label, including zero values. Label values come only from validated
-configuration and closed enums. [Observability](observability.md) explains how
-to read each family.
+## Health (unauthenticated)
+
+### `GET /health/live`
+
+Returns `{"status":"ok","config_version":4}`.
+
+### `GET /health/ready` and `GET /health`
+
+Returns `200` when at least one reachable pool or provider is `ready`, else
+`503`. Aggregate `status` is `ready`, `degraded` (at least one target is
+unhealthy/unauthenticated or any configured provider quota window is stale), or
+`not_ready`. The per-pool and per-provider breakdown is included only for
+`orchestrator`+ callers, and the full snapshot is cached for 5 seconds.
+
+## CLI subcommands
+
+The `octoroute` binary ships thin client subcommands targeting a running server
+(`--url`, `--api-key-env`, `--json`):
+
+- `octoroute budget`
+- `octoroute lease acquire|heartbeat|release|list|get`
+- `octoroute quota push`
+- `octoroute override set|clear`
+- `octoroute reload`
+- `octoroute usage`
 
 ## Security headers
 
 Every route adds `nosniff`, frame denial, no-referrer, restrictive permissions
-policy, and a deny-all content security policy. A gateway request ID is added
-even when a handler returns before routing.
+policy, and a deny-all content security policy, plus a gateway request ID.

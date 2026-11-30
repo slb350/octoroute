@@ -5,18 +5,9 @@ const REPOSITORY_CONFIG: &str = include_str!("../../../../config.toml");
 const LAPTOP_CONFIG: &str = include_str!("../../../../config.laptop.toml");
 
 fn example() -> FabricConfig {
-    FabricConfig::from_toml(REPOSITORY_CONFIG).expect("the repository v3 example must remain valid")
+    FabricConfig::from_toml(REPOSITORY_CONFIG).expect("the repository v4 example must remain valid")
 }
 
-/// Derive a config fixture by replacing a unique anchor in the repository
-/// example.
-///
-/// A plain `str::replace` whose anchor has moved silently becomes a no-op, and
-/// the test then asserts against the unmodified example while still passing.
-/// An anchor that matches more than once is the same hazard one step removed:
-/// an unrelated edit repeating the line either retargets a first-match fixture
-/// or widens a replace-all one, again without failing anything. Both are
-/// asserted, so every fixture anchor here has to be unique.
 fn config_with(anchor: &str, replacement: &str) -> String {
     assert_eq!(
         REPOSITORY_CONFIG.matches(anchor).count(),
@@ -42,10 +33,19 @@ fn repository_example_parses() {
         config.providers["codex"].runtime.kind(),
         ProviderKind::CodexCli
     );
+    assert_eq!(
+        config.providers["codex-native"].runtime.kind(),
+        ProviderKind::ExternalManaged
+    );
     let ProviderRuntimeConfig::Http { endpoint, .. } = &config.providers["zai"].runtime else {
         panic!("z.ai is an HTTP provider");
     };
     assert_eq!(endpoint.path(), "/api/coding/paas/v4/");
+    assert_eq!(config.providers["kimi"].quota.windows.len(), 1);
+    assert_eq!(
+        config.providers["kimi"].quota.windows[0].squeeze[0].before_reset_hours, 6.0,
+        "squeeze steps must be sorted ascending by before_reset_hours"
+    );
 }
 
 #[test]
@@ -54,13 +54,14 @@ fn local_only_narrows_auto_route_before_cloud_disclosure() {
     let plan = config
         .route_plan("auto", true)
         .expect("the auto route has local targets");
+    let targets = plan.flattened_targets();
     assert!(
-        plan.steps
+        targets
             .iter()
             .all(|step| matches!(step, RouteTarget::LocalPool(_)))
     );
     assert_eq!(
-        plan.steps,
+        targets,
         vec![
             RouteTarget::LocalPool("workers".to_string()),
             RouteTarget::LocalPool("supervisor-local".to_string()),
@@ -68,30 +69,27 @@ fn local_only_narrows_auto_route_before_cloud_disclosure() {
     );
 }
 
-/// A route declaring `local_only` is filtered even without the header, so the
-/// promise does not rest on config validation having refused provider steps.
 #[test]
 fn local_only_route_declaration_filters_providers_without_the_header() {
     let mut config = example();
     let route = config.routes.get_mut("auto-route").expect("auto route");
     route.privacy = RoutePrivacy::LocalOnly;
-    route
-        .steps
-        .push(RouteTarget::Provider("openrouter".to_string()));
+    route.tiers.push(RouteTier {
+        strategy: TierStrategy::Ordered,
+        targets: vec![RouteTarget::Provider("openrouter".to_string())],
+    });
 
     let plan = config
         .route_plan("auto-route", false)
         .expect("local targets remain");
     assert!(
-        plan.steps
+        plan.flattened_targets()
             .iter()
             .all(|step| matches!(step, RouteTarget::LocalPool(_))),
         "a local-only route must not plan a provider step"
     );
 }
 
-/// `PrivacyDirective` is the boundary parser: anything but the one accepted
-/// value is an error, never a silently cloud-eligible request.
 #[test]
 fn privacy_header_parsing_fails_closed() {
     use axum::http::{HeaderMap, HeaderValue};
@@ -127,7 +125,6 @@ fn privacy_header_parsing_fails_closed() {
             .expect_err(&format!("{rejected:?} must not be accepted"));
     }
 
-    // A repeated header is ambiguous and must not resolve to the weaker value.
     let mut headers = HeaderMap::new();
     headers.append(
         "x-octoroute-privacy",
@@ -165,33 +162,44 @@ fn low_reasoning_is_a_supported_policy_value() {
 }
 
 #[test]
-fn malformed_v3_toml_does_not_echo_values() {
-    let input = "config_version = 3\nsecret = \"do-not-echo\"\n[server\n";
+fn malformed_v4_toml_does_not_echo_values() {
+    let input = "config_version = 4\nsecret = \"do-not-echo\"\n[server\n";
     let error = FabricConfig::from_toml(input).expect_err("malformed TOML");
     assert!(!error.to_string().contains("do-not-echo"));
 }
 
 #[test]
-fn route_rejects_returning_local_after_cloud() {
-    let input = config_with(
-        "steps = [\"pool:workers\", \"pool:supervisor-local\", \"provider:kimi\", \"provider:zai\", \"provider:openrouter\"]",
-        "steps = [\"provider:kimi\", \"pool:workers\"]",
+fn route_rejects_returning_local_after_cloud_or_mixing_within_one_tier() {
+    let cloud_then_local = config_with(
+        "targets = [\"provider:kimi\", \"provider:zai\", \"provider:openrouter\"]",
+        "targets = [\"provider:kimi\", \"pool:workers\"]",
     );
-    let error = FabricConfig::from_toml(&input).expect_err("cloud-to-local is invalid");
+    let error = FabricConfig::from_toml(&cloud_then_local).expect_err("cloud-to-local is invalid");
     assert!(
         error
             .to_string()
             .contains("local pools must precede providers")
     );
+
+    let mixed_tier = config_with(
+        "targets = [\"pool:workers\", \"pool:supervisor-local\"]\n\n[[routing.routes.tiers]]\nstrategy = \"ordered\"\ntargets = [\"provider:kimi\", \"provider:zai\", \"provider:openrouter\"]",
+        "targets = [\"pool:workers\", \"provider:kimi\"]",
+    );
+    let error = FabricConfig::from_toml(&mixed_tier).expect_err("mixed tier is invalid");
+    assert!(error.to_string().contains("cannot mix"));
 }
 
 #[test]
 fn http_provider_requires_exactly_one_credential_source() {
-    let input = config_with(
+    let both = config_with(
         "api_key_env = \"KIMI_API_KEY\"",
         "api_key_env = \"KIMI_API_KEY\"\napi_key_command = [\"secret-tool\", \"lookup\", \"kimi\"]",
     );
-    let error = FabricConfig::from_toml(&input).expect_err("two credential sources are invalid");
+    let error = FabricConfig::from_toml(&both).expect_err("two credential sources are invalid");
+    assert!(error.to_string().contains("exactly one"));
+
+    let neither = config_with("api_key_env = \"KIMI_API_KEY\"\n", "");
+    let error = FabricConfig::from_toml(&neither).expect_err("no credential source is invalid");
     assert!(error.to_string().contains("exactly one"));
 }
 
@@ -219,7 +227,7 @@ fn anthropic_provider_requires_a_bounded_default_max_tokens() {
 }
 
 #[test]
-fn codex_provider_accepts_only_an_executable_override() {
+fn codex_and_external_managed_providers_reject_incompatible_fields() {
     let config = example();
     let ProviderRuntimeConfig::CodexCli { executable } = &config.providers["codex"].runtime else {
         panic!("codex is a CLI provider");
@@ -241,6 +249,13 @@ fn codex_provider_accepts_only_an_executable_override() {
             FabricConfig::from_toml(&input).expect_err(&format!("Codex must reject `{forbidden}`"));
         assert!(error.to_string().contains("codex_cli"));
     }
+
+    let bad_external = config_with(
+        "kind = \"external_managed\"\nmodel = \"gpt-5.6-sol\"",
+        "kind = \"external_managed\"\nmodel = \"gpt-5.6-sol\"\napi_key_env = \"OPENAI_API_KEY\"",
+    );
+    let error = FabricConfig::from_toml(&bad_external).expect_err("external_managed rejects key");
+    assert!(error.to_string().contains("external_managed"));
 }
 
 #[test]
@@ -266,8 +281,8 @@ fn auto_is_reserved_for_the_default_route_alias() {
 #[test]
 fn route_targets_cannot_repeat() {
     let input = config_with(
-        "steps = [\"provider:codex\", \"provider:openrouter\", \"provider:openai\"]",
-        "steps = [\"provider:codex\", \"provider:codex\"]",
+        "targets = [\"provider:codex\", \"provider:openrouter\", \"provider:openai\"]",
+        "targets = [\"provider:codex\", \"provider:codex\"]",
     );
     let error = FabricConfig::from_toml(&input).expect_err("duplicate target must be rejected");
     assert!(error.to_string().contains("duplicate target"));
@@ -313,32 +328,20 @@ fn upstream_deadlines_and_concurrency_are_statically_bounded() {
 }
 
 #[test]
-fn only_config_version_3_is_accepted() {
-    let wrong = config_with("config_version = 3", "config_version = 2");
+fn only_config_version_4_is_accepted() {
+    let wrong = config_with("config_version = 4", "config_version = 3");
     assert!(matches!(
-        FabricConfig::from_toml(&wrong).expect_err("version 2 must be rejected"),
-        FabricConfigError::UnsupportedVersion(2)
+        FabricConfig::from_toml(&wrong).expect_err("version 3 must be rejected"),
+        FabricConfigError::UnsupportedVersion(3)
     ));
 
-    let missing = config_with("config_version = 3\n", "");
+    let missing = config_with("config_version = 4\n", "");
     assert!(matches!(
         FabricConfig::from_toml(&missing).expect_err("an absent version must be rejected"),
         FabricConfigError::Parse { .. }
     ));
 }
 
-/// An HTTP provider with no credential source is as invalid as one with two.
-/// Only the two-source arm had a fixture, so the `has_env == has_command`
-/// equality could be narrowed to a conjunction without failing anything.
-#[test]
-fn http_provider_requires_at_least_one_credential_source() {
-    let input = config_with("api_key_env = \"KIMI_API_KEY\"\n", "");
-    let error = FabricConfig::from_toml(&input).expect_err("no credential source is invalid");
-    assert!(error.to_string().contains("exactly one"));
-}
-
-/// The laptop development profile ships in the repository and is loaded by
-/// `--config config.laptop.toml`, so it has to satisfy the same validator.
 #[test]
 fn laptop_profile_parses_and_stays_local() {
     let config =
@@ -353,22 +356,18 @@ fn laptop_profile_parses_and_stays_local() {
         .route_plan("worker", true)
         .expect("the worker route has local targets");
     assert!(
-        plan.steps
+        plan.flattened_targets()
             .iter()
             .all(|step| matches!(step, RouteTarget::LocalPool(_))),
         "the laptop worker route must not plan a provider step"
     );
 }
 
-/// A route step is unvalidated operator text. It is rejected by the parser,
-/// which never interpolates it, so no validation error may echo it either - an
-/// operator who pasted a credential into the wrong field would otherwise see it
-/// on stderr and in the startup log.
 #[test]
 fn duplicate_step_errors_never_echo_the_raw_step() {
     let input = config_with(
-        "steps = [\"provider:codex\", \"provider:openrouter\", \"provider:openai\"]",
-        "steps = [\"provider:hunter2\\nleaked\", \"provider:hunter2\\nleaked\"]",
+        "targets = [\"provider:codex\", \"provider:openrouter\", \"provider:openai\"]",
+        "targets = [\"provider:hunter2\\nleaked\", \"provider:hunter2\\nleaked\"]",
     );
     let error = FabricConfig::from_toml(&input).expect_err("an unparseable step is rejected");
     let rendered = error.to_string();
@@ -380,21 +379,16 @@ fn duplicate_step_errors_never_echo_the_raw_step() {
     );
 }
 
-/// Repeating a target that does not exist reports the missing reference, which
-/// is the actionable fault, rather than the repetition of it.
 #[test]
 fn a_repeated_unknown_target_reports_the_unknown_reference() {
     let input = config_with(
-        "steps = [\"provider:codex\", \"provider:openrouter\", \"provider:openai\"]",
-        "steps = [\"provider:absent\", \"provider:absent\"]",
+        "targets = [\"provider:codex\", \"provider:openrouter\", \"provider:openai\"]",
+        "targets = [\"provider:absent\", \"provider:absent\"]",
     );
     let error = FabricConfig::from_toml(&input).expect_err("an unknown provider is rejected");
     assert!(error.to_string().contains("unknown provider"));
 }
 
-/// Every name that keys a map is checked for collision on insert. A collision
-/// that silently overwrote would drop a pool, provider, or route from a
-/// validated configuration without any diagnostic.
 #[test]
 fn pool_provider_route_and_member_names_must_be_unique() {
     for (anchor, replacement, expected) in [
@@ -425,31 +419,29 @@ fn pool_provider_route_and_member_names_must_be_unique() {
     }
 }
 
-/// A step naming a pool or provider that no longer exists is a configuration
-/// error, never a route that silently loses a step at startup.
 #[test]
 fn route_steps_must_reference_configured_targets() {
-    let unknown_pool = config_with("steps = [\"pool:workers\"]", "steps = [\"pool:absent\"]");
+    let unknown_pool = config_with(
+        "targets = [\"pool:workers\"]",
+        "targets = [\"pool:absent\"]",
+    );
     let error = FabricConfig::from_toml(&unknown_pool).expect_err("an unknown pool is rejected");
     assert!(error.to_string().contains("unknown local pool"));
 
     let unknown_provider = config_with(
-        "steps = [\"provider:codex\", \"provider:openrouter\", \"provider:openai\"]",
-        "steps = [\"provider:absent\"]",
+        "targets = [\"provider:codex\", \"provider:openrouter\", \"provider:openai\"]",
+        "targets = [\"provider:absent\"]",
     );
     let error =
         FabricConfig::from_toml(&unknown_provider).expect_err("an unknown provider is rejected");
     assert!(error.to_string().contains("unknown provider"));
 }
 
-/// A route's declared privacy and its declared steps must agree at validation
-/// time. Plan filtering enforces the promise at runtime, but a configuration
-/// whose two halves disagree is an operator error that should never start.
 #[test]
 fn route_privacy_and_steps_must_agree() {
     let local_only_with_provider = config_with(
-        "steps = [\"pool:workers\"]",
-        "steps = [\"pool:workers\", \"provider:openrouter\"]",
+        "targets = [\"pool:workers\"]",
+        "targets = [\"pool:workers\"]\n[[routing.routes.tiers]]\ntargets = [\"provider:openrouter\"]",
     );
     let error = FabricConfig::from_toml(&local_only_with_provider)
         .expect_err("a local_only route cannot name a provider");
@@ -460,8 +452,8 @@ fn route_privacy_and_steps_must_agree() {
     );
 
     let cloud_only_with_pool = config_with(
-        "steps = [\"provider:codex\", \"provider:openrouter\", \"provider:openai\"]",
-        "steps = [\"pool:workers\", \"provider:codex\"]",
+        "targets = [\"provider:codex\", \"provider:openrouter\", \"provider:openai\"]",
+        "targets = [\"pool:workers\"]",
     );
     let error = FabricConfig::from_toml(&cloud_only_with_pool)
         .expect_err("a cloud_only route cannot name a pool");
@@ -472,15 +464,11 @@ fn route_privacy_and_steps_must_agree() {
     );
 }
 
-/// The default fallback set has six triggers and deliberately excludes
-/// `unauthenticated`: falling forward on a rejected credential turns an expired
-/// key into silently redirected traffic and spend. Membership is pinned exactly
-/// so neither an addition nor a removal can arrive unnoticed.
 #[test]
-fn omitted_fallback_on_defaults_to_six_triggers_without_unauthenticated() {
+fn omitted_fallback_on_defaults_to_seven_triggers_without_unauthenticated() {
     let input = config_with(
-        "steps = [\"pool:workers\"]\ndefault_reasoning_effort = \"medium\"\nfallback_on = [\"busy\", \"unhealthy\", \"context_overflow\", \"incompatible\", \"precommit_failure\"]",
-        "steps = [\"pool:workers\"]\ndefault_reasoning_effort = \"medium\"",
+        "model = \"worker\"\nprivacy = \"local_only\"\npin_policy = \"strict\"\npriority = \"normal\"\ndefault_reasoning_effort = \"medium\"\nfallback_on = [\"busy\", \"unhealthy\", \"context_overflow\", \"incompatible\", \"precommit_failure\"]",
+        "model = \"worker\"\nprivacy = \"local_only\"\npin_policy = \"strict\"\npriority = \"normal\"\ndefault_reasoning_effort = \"medium\"",
     );
     let config = FabricConfig::from_toml(&input).expect("fallback_on is optional");
     let fallback_on = &config.routes["worker"].fallback_on;
@@ -493,6 +481,7 @@ fn omitted_fallback_on_defaults_to_six_triggers_without_unauthenticated() {
             FallbackTrigger::Incompatible,
             FallbackTrigger::RateLimited,
             FallbackTrigger::PrecommitFailure,
+            FallbackTrigger::BudgetExhausted,
         ])
     );
     assert!(
@@ -501,12 +490,11 @@ fn omitted_fallback_on_defaults_to_six_triggers_without_unauthenticated() {
     );
 }
 
-/// `unauthenticated` is selectable, just never default.
 #[test]
 fn unauthenticated_is_an_accepted_configured_trigger() {
     let input = config_with(
-        "steps = [\"pool:workers\"]\ndefault_reasoning_effort = \"medium\"\nfallback_on = [\"busy\", \"unhealthy\", \"context_overflow\", \"incompatible\", \"precommit_failure\"]",
-        "steps = [\"pool:workers\"]\ndefault_reasoning_effort = \"medium\"\nfallback_on = [\"busy\", \"unauthenticated\"]",
+        "model = \"worker\"\nprivacy = \"local_only\"\npin_policy = \"strict\"\npriority = \"normal\"\ndefault_reasoning_effort = \"medium\"\nfallback_on = [\"busy\", \"unhealthy\", \"context_overflow\", \"incompatible\", \"precommit_failure\"]",
+        "model = \"worker\"\nprivacy = \"local_only\"\npin_policy = \"strict\"\npriority = \"normal\"\ndefault_reasoning_effort = \"medium\"\nfallback_on = [\"busy\", \"unauthenticated\"]",
     );
     let config = FabricConfig::from_toml(&input).expect("unauthenticated is a valid trigger");
     assert!(
@@ -516,10 +504,8 @@ fn unauthenticated_is_an_accepted_configured_trigger() {
     );
 }
 
-/// The token-count deadline is bounded separately from the total deadline, and
-/// a first-byte deadline must fit inside the total it subdivides.
 #[test]
-fn local_pool_deadlines_are_bounded_against_their_own_limits() {
+fn local_pool_deadlines_and_probe_modes_are_validated() {
     let token_count = config_with(
         "default_max_output_tokens = 16384\ntimeout_ms = 1800000",
         "default_max_output_tokens = 16384\ntimeout_ms = 1800000\ntoken_count_timeout_ms = 120001",
@@ -535,6 +521,13 @@ fn local_pool_deadlines_are_bounded_against_their_own_limits() {
     let error = FabricConfig::from_toml(&first_byte)
         .expect_err("a first-byte deadline cannot exceed the total");
     assert!(error.to_string().contains("first_byte_timeout_ms"));
+
+    let bad_exact = config_with(
+        "probe_mode = \"llama_cpp\"\ncontext_admission = \"exact\"\nmodel = \"coding-worker-model\"",
+        "probe_mode = \"strata\"\ncontext_admission = \"exact\"\nmodel = \"coding-worker-model\"",
+    );
+    let error = FabricConfig::from_toml(&bad_exact).expect_err("strata cannot use exact");
+    assert!(error.to_string().contains("llama_cpp"));
 }
 
 #[test]
@@ -548,4 +541,47 @@ fn local_pool_output_budget_must_be_positive_and_leave_input_room() {
             .expect_err(&format!("output budget {output_tokens} must be rejected"));
         assert!(error.to_string().contains("default_max_output_tokens"));
     }
+}
+
+#[test]
+fn scoped_clients_validate_allowed_routes_and_resource_groups_cross_reference() {
+    let bad_route = config_with(
+        "role = \"admin\"",
+        "role = \"inference\"\nallowed_routes = [\"nonexistent\"]",
+    );
+    let error = FabricConfig::from_toml(&bad_route).expect_err("unknown allowed_route");
+    assert!(error.to_string().contains("unknown virtual route"));
+
+    let bad_group = config_with(
+        "resource_group = \"supervisor-host\"",
+        "resource_group = \"missing-host\"",
+    );
+    let error = FabricConfig::from_toml(&bad_group).expect_err("unknown resource_group");
+    assert!(error.to_string().contains("unknown resource group"));
+
+    let with_cidr = config_with(
+        "trusted_local_cidrs = []",
+        "trusted_local_cidrs = [\"100.64.0.0/10\"]",
+    );
+    let parsed = FabricConfig::from_toml(&with_cidr).expect("valid trusted_local_cidrs");
+    assert!(
+        parsed
+            .local_ip_policy()
+            .is_trusted("100.64.0.10".parse().expect("ip"))
+    );
+    assert_eq!(
+        RouteTarget::LocalPool("workers".into()).key(),
+        "pool:workers"
+    );
+    assert_eq!(RouteTarget::Provider("kimi".into()).key(), "provider:kimi");
+    assert_eq!(parsed.local_pools["workers"].total_max_active_sessions(), 3);
+    assert_eq!(ProviderProtocol::OpenAi.as_str(), "open_ai");
+    assert_eq!(
+        ProviderProtocol::OpenAiResponses.as_str(),
+        "open_ai_responses"
+    );
+    assert_eq!(ProviderProtocol::Anthropic.as_str(), "anthropic");
+    assert_eq!(RoutePrivacy::LocalOnly.as_str(), "local_only");
+    assert_eq!(RoutePrivacy::CloudAllowed.as_str(), "cloud_allowed");
+    assert_eq!(RoutePrivacy::CloudOnly.as_str(), "cloud_only");
 }

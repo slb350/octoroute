@@ -129,10 +129,10 @@ async fn missing_provider_credential_surfaces_instead_of_rerouting_spend() {
         .routes
         .get_mut("cloud-sota")
         .expect("cloud route")
-        .steps = vec![
-        RouteTarget::Provider("zai".to_string()),
-        RouteTarget::Provider("openrouter".to_string()),
-    ];
+        .set_ordered_targets(vec![
+            RouteTarget::Provider("zai".to_string()),
+            RouteTarget::Provider("openrouter".to_string()),
+        ]);
     let environment = TestEnvironment::default()
         .with("OCTOROUTE_API_KEY", "inbound-test-key")
         .with("OPENROUTER_API_KEY", "openrouter-test-key");
@@ -188,10 +188,10 @@ async fn unauthenticated_fallback_is_available_when_explicitly_configured() {
     set_provider_endpoint(&mut config, "zai", endpoint.clone());
     set_provider_endpoint(&mut config, "openrouter", endpoint);
     let route = config.routes.get_mut("cloud-sota").expect("cloud route");
-    route.steps = vec![
+    route.set_ordered_targets(vec![
         RouteTarget::Provider("zai".to_string()),
         RouteTarget::Provider("openrouter".to_string()),
-    ];
+    ]);
     route.fallback_on.insert(FallbackTrigger::Unauthenticated);
     let environment = TestEnvironment::default()
         .with("OCTOROUTE_API_KEY", "inbound-test-key")
@@ -268,10 +268,10 @@ async fn provider_response_fallback_obeys_the_closed_trigger_set() {
         set_provider_endpoint(&mut config, "zai", endpoint.clone());
         set_provider_endpoint(&mut config, "openrouter", endpoint);
         let route = config.routes.get_mut("cloud-sota").expect("cloud route");
-        route.steps = vec![
+        route.set_ordered_targets(vec![
             RouteTarget::Provider("zai".to_string()),
             RouteTarget::Provider("openrouter".to_string()),
-        ];
+        ]);
         if let Some(trigger) = remove_trigger {
             route.fallback_on.remove(&trigger);
         }

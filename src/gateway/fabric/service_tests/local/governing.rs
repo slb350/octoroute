@@ -61,10 +61,10 @@ async fn an_unresolvable_provider_credential_outranks_an_earlier_busy_pool() {
     mount_busy_local(&server).await;
     let mut config = local_config(&server);
     let route = config.routes.get_mut("auto-route").expect("auto route");
-    route.steps = vec![
+    route.set_ordered_targets(vec![
         RouteTarget::LocalPool("workers".to_string()),
         RouteTarget::Provider("zai".to_string()),
-    ];
+    ]);
     // No `ZAI_API_KEY`, so the provider step is refused as unauthenticated
     // without any request reaching the network.
     let service = service_from_config(

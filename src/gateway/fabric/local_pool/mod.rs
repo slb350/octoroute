@@ -1,24 +1,27 @@
-//! Runtime admission for a pool of equivalent llama.cpp servers.
-//!
-//! [`member`] holds one member's health, slot, and token-count probes.
+//! Runtime admission for local inference pools (llama.cpp, Strata, oMLX, OpenAI-compatible).
 
 mod member;
+mod types;
 
 #[cfg(test)]
 mod mutation_tests;
 
 use member::{InputTokenError, Member, MemberState};
+pub(crate) use types::LocalAdmitOptions;
+pub use types::{LlamaCppPoolBuildError, PoolAdmissionOutcome, PoolAdmissionState, PoolLease};
 
-use super::transport::UpstreamDeadlines;
-use super::{LocalCapability, LocalPoolConfig};
+use super::{
+    LocalCapability, LocalPoolConfig, queue::PrioritySemaphore,
+    resource_group::ResourceGroupRegistry, transport::UpstreamDeadlines,
+};
 use crate::gateway::{
     env::Environment,
     http_client::{LOCAL_CHAT_COMPLETIONS_PATH, endpoint_url},
-    request::{GatewayRequest, GatewayRequestError, RequestFeature},
+    request::{GatewayRequest, GatewayRequestError, RequestFeature, validate_destination_model},
 };
 use bytes::Bytes;
 use reqwest::{Client, Url};
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::ExposeSecret;
 use std::{
     sync::{
         Arc,
@@ -26,146 +29,14 @@ use std::{
     },
     time::Duration,
 };
-use thiserror::Error;
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Mutex;
 
-const HEALTH_PATH: &str = "health";
 const SLOTS_PATH: &str = "slots?fail_on_no_slot=1";
 const INPUT_TOKENS_PATH: &str = "v1/chat/completions/input_tokens";
 pub(super) const HEALTH_CACHE_TTL: Duration = Duration::from_secs(1);
 pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Fail-closed result of trying to admit one request to a local pool.
-#[derive(Debug)]
-pub enum PoolAdmissionOutcome {
-    Admitted(Box<PoolLease>),
-    Rejected(PoolAdmissionState),
-}
-
-impl PoolAdmissionOutcome {
-    /// Bounded state suitable for route-policy and metrics mapping.
-    pub fn state(&self) -> PoolAdmissionState {
-        match self {
-            Self::Admitted(_) => PoolAdmissionState::Ready,
-            Self::Rejected(state) => *state,
-        }
-    }
-
-    /// Consume an admitted outcome and return its lease.
-    pub fn into_lease(self) -> Option<PoolLease> {
-        match self {
-            Self::Admitted(lease) => Some(*lease),
-            Self::Rejected(_) => None,
-        }
-    }
-}
-
-/// Bounded local-pool admission state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PoolAdmissionState {
-    Ready,
-    Disabled,
-    Incompatible,
-    Busy,
-    Unhealthy,
-    ContextOverflow,
-    /// A member is otherwise healthy but its token-count endpoint did not
-    /// answer usably, so exact context admission cannot be decided.
-    ///
-    /// `/v1/chat/completions/input_tokens` is not part of the OpenAI surface. A
-    /// llama.cpp upgrade or a compatible-but-different server can drop it while
-    /// `/health` and `/slots` still report a working member, and this state
-    /// keeps that case distinguishable from an unreachable one.
-    TokenCountUnavailable,
-    /// A member, or a proxy in front of it, rejected the configured credential.
-    /// Excluded from default fallback so an expired key cannot silently spill
-    /// requests and spend to a provider.
-    Unauthenticated,
-}
-
-/// Lease held through the complete upstream response body.
-pub struct PoolLease {
-    pool: String,
-    member: String,
-    model_revision: String,
-    chat_url: Url,
-    api_key: Option<SecretString>,
-    request_body: Bytes,
-    deadlines: UpstreamDeadlines,
-    _permit: OwnedSemaphorePermit,
-}
-
-/// Redacting `Debug`: a lease holds the serialized prompt and the member
-/// credential, so a derived impl would write both to any log that formats it.
-impl std::fmt::Debug for PoolLease {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("PoolLease")
-            .field("pool", &self.pool)
-            .field("member", &self.member)
-            .field("model_revision", &self.model_revision)
-            .field("request_body", &"[REDACTED]")
-            .field("api_key", &"[REDACTED]")
-            .finish()
-    }
-}
-
-impl PoolLease {
-    pub fn pool(&self) -> &str {
-        &self.pool
-    }
-
-    pub fn member(&self) -> &str {
-        &self.member
-    }
-
-    pub fn model_revision(&self) -> &str {
-        &self.model_revision
-    }
-
-    pub fn chat_url(&self) -> &Url {
-        &self.chat_url
-    }
-
-    pub(crate) fn into_transport_parts(
-        self,
-    ) -> (
-        Url,
-        Option<SecretString>,
-        Bytes,
-        UpstreamDeadlines,
-        OwnedSemaphorePermit,
-    ) {
-        (
-            self.chat_url,
-            self.api_key,
-            self.request_body,
-            self.deadlines,
-            self._permit,
-        )
-    }
-}
-
-/// Build failures detected before the v3 service starts accepting requests.
-#[derive(Debug, Error)]
-pub enum LlamaCppPoolBuildError {
-    #[error("local pool `{pool}` has no enabled members")]
-    NoEnabledMembers { pool: String },
-    #[error(
-        "environment variable `{name}` required by local member `{member}` is missing or empty"
-    )]
-    MissingEnvironmentVariable { member: String, name: String },
-    #[error(
-        "credential referenced by local member `{member}` must use visible ASCII without whitespace"
-    )]
-    InvalidCredential { member: String },
-    #[error("could not resolve `{path}` for local member `{member}`")]
-    InvalidPath { member: String, path: String },
-    #[error("could not build isolated llama.cpp HTTP client")]
-    HttpClient(#[source] reqwest::Error),
-}
-
-/// Independently admitted pool of equivalent llama.cpp replicas.
+/// Independently admitted pool of equivalent local inference replicas.
 #[derive(Clone)]
 pub struct LlamaCppPool {
     inner: Arc<PoolInner>,
@@ -181,31 +52,28 @@ struct PoolInner {
 struct RankedMember<'a> {
     index: usize,
     member: &'a Member,
-    rank: (usize, u16, usize),
+    rank: (usize, u8, u16, usize),
 }
 
 impl LlamaCppPool {
-    /// Build a local pool over the shared test client.
-    ///
-    /// Test-only. Production builds every pool with [`Self::with_client`] so
-    /// local probes, local inference, and every provider share the one pooled
-    /// rustls client; a second client here would quietly break that invariant.
     #[cfg(test)]
     pub fn new(
         config: &LocalPoolConfig,
         environment: &(impl Environment + ?Sized),
     ) -> Result<Self, LlamaCppPoolBuildError> {
-        Self::with_client(
+        Self::with_client_and_groups(
             config,
             environment,
             super::test_support::shared_http_client(),
+            &ResourceGroupRegistry::default(),
         )
     }
 
-    pub(crate) fn with_client(
+    pub(crate) fn with_client_and_groups(
         config: &LocalPoolConfig,
         environment: &(impl Environment + ?Sized),
         client: Client,
+        groups: &ResourceGroupRegistry,
     ) -> Result<Self, LlamaCppPoolBuildError> {
         let mut members = Vec::new();
         for member in config.members.iter().filter(|member| member.enabled) {
@@ -231,18 +99,34 @@ impl LlamaCppPool {
                 }
                 None => None,
             };
+            let status_url = match config.status_path.as_deref() {
+                Some(path) => Some(resolve(&member.base_url, path, &member.name)?),
+                None => None,
+            };
+            let resource_group = member
+                .resource_group
+                .as_deref()
+                .and_then(|name| groups.get(name))
+                .cloned();
             members.push(Member {
                 name: member.name.clone(),
                 priority: member.priority,
                 api_key,
                 client: client.clone(),
-                health_url: resolve(&member.base_url, HEALTH_PATH, &member.name)?,
+                probe_mode: config.probe_mode,
+                context_admission: config.context_admission,
+                health_url: resolve(&member.base_url, &config.health_path, &member.name)?,
+                status_url,
                 slots_url: resolve(&member.base_url, SLOTS_PATH, &member.name)?,
                 input_tokens_url: resolve(&member.base_url, INPUT_TOKENS_PATH, &member.name)?,
                 chat_url: resolve(&member.base_url, LOCAL_CHAT_COMPLETIONS_PATH, &member.name)?,
-                permits: Arc::new(Semaphore::new(member.max_in_flight)),
+                permits: PrioritySemaphore::new(member.max_in_flight, config.max_queue_depth),
+                resource_group,
+                #[cfg(test)]
                 max_in_flight: member.max_in_flight,
+                max_active_sessions: member.max_active_sessions,
                 cached_health: Mutex::new(None),
+                status_absent_until: Mutex::new(None),
                 token_count_timeout: Duration::from_millis(config.token_count_timeout_ms),
             });
         }
@@ -268,10 +152,53 @@ impl LlamaCppPool {
         })
     }
 
-    /// Try every eligible member without waiting for local capacity.
+    /// Pool configuration snapshot.
+    pub(crate) fn config(&self) -> &LocalPoolConfig {
+        &self.inner.config
+    }
+
+    /// Total active in-flight turns across all members.
+    pub(crate) fn in_flight(&self) -> usize {
+        self.inner.members.iter().map(Member::in_flight).sum()
+    }
+
+    /// Select the best healthy member for an explicit lane lease (`POST /v1/leases`).
+    pub(crate) async fn select_member_for_lease(&self) -> Option<(String, Option<String>, usize)> {
+        if !self.inner.config.enabled {
+            return None;
+        }
+        for RankedMember { index, member, .. } in self.candidates_with_busy() {
+            if matches!(
+                member.availability_state().await,
+                MemberState::Ready | MemberState::Busy
+            ) {
+                self.inner
+                    .cursor
+                    .store((index + 1) % self.inner.members.len(), Ordering::Relaxed);
+                return Some((
+                    member.name.clone(),
+                    member.resource_group.as_ref().map(|g| g.name().to_string()),
+                    member.max_active_sessions,
+                ));
+            }
+        }
+        None
+    }
+
+    /// Try every eligible member using default fail-fast options.
     pub async fn try_admit(
         &self,
         request: &GatewayRequest,
+    ) -> Result<PoolAdmissionOutcome, GatewayRequestError> {
+        self.try_admit_with_options(request, LocalAdmitOptions::default())
+            .await
+    }
+
+    /// Admit a request respecting priority queueing, hardware groups, and optional session pinning.
+    pub(crate) async fn try_admit_with_options(
+        &self,
+        request: &GatewayRequest,
+        options: LocalAdmitOptions<'_>,
     ) -> Result<PoolAdmissionOutcome, GatewayRequestError> {
         if !self.inner.config.enabled {
             return Ok(PoolAdmissionOutcome::Rejected(PoolAdmissionState::Disabled));
@@ -284,11 +211,6 @@ impl LlamaCppPool {
 
         let output_tokens =
             request.output_token_budget(self.inner.config.default_max_output_tokens)?;
-        // The reservation alone can already exceed the window, and no token
-        // count can change that. Probing first would disclose the prompt to a
-        // member, and burn a token count per member, to reach a verdict the
-        // configuration had already decided. A non-empty prompt is always at
-        // least one token, so equality overflows too.
         if u64::from(output_tokens) + u64::from(self.inner.config.context_safety_tokens)
             >= u64::from(self.inner.config.context_window)
         {
@@ -296,17 +218,64 @@ impl LlamaCppPool {
                 PoolAdmissionState::ContextOverflow,
             ));
         }
-        let request_body = self.request_body(request)?;
-        let candidates = self.candidates();
+
+        validate_destination_model(&self.inner.config.model)?;
+        let queue_timeout = options
+            .queue_timeout_override
+            .unwrap_or_else(|| Duration::from_millis(self.inner.config.queue_timeout_ms));
+
+        let candidates = match (options.pinned_member, options.allow_replica_failover) {
+            (Some(pinned), false) => {
+                let Some((index, member)) = self
+                    .inner
+                    .members
+                    .iter()
+                    .enumerate()
+                    .find(|(_, m)| m.name == pinned)
+                else {
+                    return Ok(PoolAdmissionOutcome::Rejected(
+                        PoolAdmissionState::Unhealthy,
+                    ));
+                };
+                vec![RankedMember {
+                    index,
+                    member,
+                    rank: (0, 0, 0, 0),
+                }]
+            }
+            (Some(pinned), true) => {
+                let mut list = if queue_timeout.is_zero() {
+                    self.candidates()
+                } else {
+                    self.candidates_with_busy()
+                };
+                list.sort_by_key(|c| (c.member.name != pinned, c.rank));
+                list
+            }
+            (None, _) => {
+                if queue_timeout.is_zero() {
+                    self.candidates()
+                } else {
+                    self.candidates_with_busy()
+                }
+            }
+        };
+
         if candidates.is_empty() {
             return Ok(PoolAdmissionOutcome::Rejected(PoolAdmissionState::Busy));
         }
 
+        // Defer JSON serialization until a member actually passes permit and health/slot checks,
+        // then reuse the exact same Bytes for token counting and inference dispatch.
+        let mut serialized_body: Option<Bytes> = None;
         let mut degraded = Degradations::default();
         for RankedMember { index, member, .. } in candidates {
-            let permit = match Arc::clone(&member.permits).try_acquire_owned() {
-                Ok(permit) => permit,
-                Err(_) => {
+            let permits = match member
+                .acquire_permits(options.priority, queue_timeout)
+                .await
+            {
+                Some(permits) => permits,
+                None => {
                     degraded.busy = true;
                     continue;
                 }
@@ -324,6 +293,14 @@ impl LlamaCppPool {
                 }
                 MemberState::Ready => {}
             }
+            let request_body = match &serialized_body {
+                Some(bytes) => bytes.clone(),
+                None => {
+                    let bytes = self.request_body(request)?;
+                    serialized_body = Some(bytes.clone());
+                    bytes
+                }
+            };
             let input_tokens = match member.input_tokens(request_body.clone()).await {
                 Ok(input_tokens) => input_tokens,
                 Err(InputTokenError::Transport) => continue,
@@ -335,19 +312,11 @@ impl LlamaCppPool {
                     degraded.busy = true;
                     continue;
                 }
-                // A rejected credential is the operator's to fix, and every
-                // member of a pool is configured from the same environment.
-                // Trying the rest would turn one visible failure into a pool
-                // that merely looks sick, which the default fallback set spills
-                // to a paid provider.
                 Err(InputTokenError::Unauthenticated) => {
                     return Ok(PoolAdmissionOutcome::Rejected(
                         PoolAdmissionState::Unauthenticated,
                     ));
                 }
-                // Deterministic across equivalent members: retrying would
-                // re-disclose the same prompt for the same refusal, and
-                // reporting it as ill-health spills it to a provider.
                 Err(InputTokenError::RequestRejected) => {
                     return Ok(PoolAdmissionOutcome::Rejected(
                         PoolAdmissionState::Incompatible,
@@ -363,12 +332,15 @@ impl LlamaCppPool {
                 ));
             }
 
+            member.mark_loaded_model(&self.inner.config.model);
             self.inner
                 .cursor
                 .store((index + 1) % self.inner.members.len(), Ordering::Relaxed);
             return Ok(PoolAdmissionOutcome::Admitted(Box::new(PoolLease {
                 pool: self.inner.config.name.clone(),
                 member: member.name.clone(),
+                resource_group: member.resource_group.as_ref().map(|g| g.name().to_string()),
+                model: self.inner.config.model.clone(),
                 model_revision: self.inner.config.model_revision.clone(),
                 chat_url: member.chat_url.clone(),
                 api_key: member.api_key.clone(),
@@ -377,19 +349,13 @@ impl LlamaCppPool {
                     self.inner.config.timeout_ms,
                     self.inner.config.first_byte_timeout_ms,
                 ),
-                _permit: permit,
+                permits,
             })));
         }
 
         Ok(PoolAdmissionOutcome::Rejected(degraded.state()))
     }
 
-    /// Return whether any member could accept a request now, without reserving it.
-    ///
-    /// This exercises every endpoint admission depends on, token counting
-    /// included. Reporting `ready` from `/health` and `/slots` alone would let a
-    /// pool whose token endpoint has gone missing look healthy indefinitely
-    /// while rejecting every request it is offered.
     pub async fn readiness_state(&self) -> PoolAdmissionState {
         if !self.inner.config.enabled {
             return PoolAdmissionState::Disabled;
@@ -397,7 +363,7 @@ impl LlamaCppPool {
         let probe_body = self.token_count_probe_body();
         let mut degraded = Degradations::default();
         for RankedMember { member, .. } in self.candidates_with_busy() {
-            if member.permits.available_permits() == 0 {
+            if !member.immediately_available() {
                 degraded.busy = true;
                 continue;
             }
@@ -421,12 +387,6 @@ impl LlamaCppPool {
         degraded.state()
     }
 
-    /// Serialize the one body reused for token counting and dispatch.
-    ///
-    /// The pool's `default_reasoning_effort` is injected only when the pool
-    /// declares the `reasoning` capability. Injecting it into a pool that never
-    /// advertised reasoning adds a control the operator did not configure the
-    /// model to accept.
     fn request_body(&self, request: &GatewayRequest) -> Result<Bytes, GatewayRequestError> {
         if self
             .inner
@@ -443,37 +403,35 @@ impl LlamaCppPool {
         }
     }
 
-    /// Smallest well-formed body that exercises the token-count endpoint.
-    ///
-    /// Readiness carries no client prompt, so the probe body is fixed and
-    /// precomputed once when the pool is built.
     fn token_count_probe_body(&self) -> Bytes {
         self.inner.token_count_probe_body.clone()
     }
 
     fn candidates(&self) -> Vec<RankedMember<'_>> {
         let mut candidates = self.candidates_with_busy();
-        candidates.retain(|candidate| candidate.member.permits.available_permits() > 0);
+        candidates.retain(|candidate| candidate.member.immediately_available());
         candidates
     }
 
-    /// Snapshot load before sorting; priority breaks load ties, then rotation
-    /// determines a unique position for each member.
+    /// Snapshot load once; prefer lower in-flight load, warm loaded model on
+    /// shared resource group, configured priority, and rotating cursor.
     fn candidates_with_busy(&self) -> Vec<RankedMember<'_>> {
         let count = self.inner.members.len();
         let cursor = self.inner.cursor.load(Ordering::Relaxed) % count;
+        let model = self.inner.config.model.as_str();
         let mut candidates = self
             .inner
             .members
             .iter()
             .enumerate()
             .map(|(index, member)| {
-                let in_flight = member.max_in_flight - member.permits.available_permits();
+                let in_flight = member.in_flight();
+                let model_cold = u8::from(!member.has_loaded_model(model));
                 let rotation = (index + count - cursor) % count;
                 RankedMember {
                     index,
                     member,
-                    rank: (in_flight, member.priority, rotation),
+                    rank: (in_flight, model_cold, member.priority, rotation),
                 }
             })
             .collect::<Vec<_>>();
@@ -482,11 +440,6 @@ impl LlamaCppPool {
     }
 }
 
-/// What one pass over the members observed, when none of them could be used.
-///
-/// `try_admit` and `readiness_state` exist to agree with each other, so the
-/// precedence between the degraded states is stated once rather than asserted
-/// separately in each.
 #[derive(Debug, Default, Clone, Copy)]
 struct Degradations {
     unauthenticated: bool,
@@ -495,11 +448,6 @@ struct Degradations {
 }
 
 impl Degradations {
-    /// Collapse "nothing could be admitted" into one bounded state.
-    ///
-    /// A rejected credential outranks everything else: it is the one condition
-    /// here that no amount of waiting fixes and that the default fallback set
-    /// must not route around.
     const fn state(self) -> PoolAdmissionState {
         if self.unauthenticated {
             PoolAdmissionState::Unauthenticated
@@ -525,14 +473,6 @@ fn request_is_compatible(
     })
 }
 
-/// Resolve one member endpoint relative to its configured base URL.
-///
-/// `Url::join` treats a base path without a trailing slash as a file and drops
-/// its last segment, so `http://member/llama` would resolve `health` to
-/// `http://member/health`. `LocalPoolConfig` and `LocalMemberConfig` are public
-/// with public fields, so a pool can be built from a value the configuration
-/// validator never saw; normalizing here keeps resolution correct either way
-/// instead of depending on validation having run.
 fn resolve(base: &Url, path: &str, member: &str) -> Result<Url, LlamaCppPoolBuildError> {
     let mut base = base.clone();
     if !base.path().ends_with('/') {

@@ -122,10 +122,11 @@ fn empty_content_fails_closed() {
     }
 }
 
-/// Anthropic refuses an empty tool result, while a non-empty result is part of
-/// the supported tool-history shape. The distinction must survive translation.
+/// Coding harnesses (such as `pi`) legitimately return `""` for silent tool
+/// commands; Anthropic accepts an empty string on `tool_result.content`, while
+/// `null` and an empty block array still fail closed.
 #[test]
-fn an_empty_string_tool_result_is_distinct_from_a_non_empty_result() {
+fn an_empty_string_tool_result_is_distinct_from_null_or_empty_array() {
     let config = config();
     let request_with_result = |content| {
         request(json!({
@@ -142,9 +143,17 @@ fn an_empty_string_tool_result_is_distinct_from_a_non_empty_result() {
         }))
     };
 
-    let error = build_request(&config.providers["kimi"], &request_with_result(json!("")))
-        .expect_err("an empty tool result must fail closed");
-    assert!(error.is_incompatible());
+    for invalid in [Value::Null, json!([])] {
+        let error = build_request(&config.providers["kimi"], &request_with_result(invalid))
+            .expect_err("null or empty array tool result must fail closed");
+        assert!(error.is_incompatible());
+    }
+
+    let empty_text = build_request(&config.providers["kimi"], &request_with_result(json!("")))
+        .expect("an empty string tool result is accepted for silent commands");
+    let empty_text: Value =
+        serde_json::from_slice(&empty_text.body).expect("translated request JSON");
+    assert_eq!(empty_text["messages"][2]["content"][0]["content"], "");
 
     let translated = build_request(
         &config.providers["kimi"],

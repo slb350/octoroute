@@ -1,10 +1,10 @@
 [package]
 name = "octoroute"
-version = "3.1.1"
+version = "4.0.0"
 edition = "2024"
 rust-version = "1.90"
 authors = ["Steve Brandon"]
-description = "OpenAI-compatible inference fabric for local pools and cloud providers"
+description = "Session-, capacity-, and quota-aware inference fabric for local pools and cloud providers"
 license = "MIT"
 repository = "https://github.com/slb350/octoroute"
 exclude = ["CLAUDE.md", ".Codex", ".cargo", "scripts", ".githooks", ".github", "docs/plans", "Cross.toml", "clippy.toml", "justfile", "rust-toolchain.toml", ".markdownlint.json", ".markdownlintignore"]
@@ -48,6 +48,8 @@ uuid = { version = "1", features = ["v4"] }
 clap = { version = "4", features = ["derive"] }
 tempfile = "3"
 libc = "0.2"
+# Keep bundled SQLite above RUSTSEC-2026-0459 (libsqlite3-sys >= 0.39.0).
+rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

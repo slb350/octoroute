@@ -1,133 +1,104 @@
 # Security
 
-Octoroute is an authenticated proxy across local and external trust boundaries.
-Treat its configuration, service account, `.env`, and listening interface as
-security-sensitive.
+Octoroute is an authenticated proxy and capacity-control plane across local and
+external trust boundaries. Treat its configuration, service account, `.env`,
+SQLite state database, and listening interface as security-sensitive.
 
-## Inbound authentication
+## Scoped static authentication
 
-Every chat, model-list, and metrics request requires the bearer secret named by
-`server.api_key_env`. Comparison is constant-time. Missing and invalid values
-produce bounded errors without echoing credentials.
+Every inference, control-plane, and admin endpoint authenticates against
+`[[server.clients]]` using constant-time secret comparison. Raw keys never
+appear in TOML; each client names an `api_key_env` variable resolved from the
+process environment or optional `.env` beside `config.toml`.
 
-Use a long random value, restrict `.env` to the service account, and bind to
-loopback unless remote clients require access. Put TLS and network access
-control in front of non-loopback deployments.
+Roles follow a strict hierarchy (`admin > orchestrator > inference`):
+
+- `inference` (e.g., worker harnesses): data-plane routes (`/v1/chat/completions`,
+  `/v1/messages`, `/v1/responses`, `/v1/models`) filtered by optional
+  `allowed_routes`, optional forced `privacy = "local_only"`, and per-client
+  `requests_per_minute`. Cannot view budgets, manipulate leases, push quotas,
+  read usage, reload config, or scrape `/metrics`.
+- `orchestrator`: `inference` plus `/v1/leases*`, `/v1/budget`, `/v1/usage`,
+  `/v1/providers/{name}/quota`, and authenticated `/health/ready` breakdowns.
+- `admin`: `orchestrator` plus `/v1/providers/{name}/override`,
+  `/v1/admin/reload`, and `/metrics`.
+
+`/v1/messages` accepts either `Authorization: Bearer` or Anthropic-native
+`x-api-key` (rejecting mismatched dual headers); all other authenticated routes
+require `Authorization: Bearer`.
 
 ## Credential isolation
 
-Configuration contains credential names, never raw values. Process environment
-values override the optional `.env` beside the selected config file.
-
-The inbound secret and enabled local-member secrets resolve and must be
-header-safe visible ASCII during service construction. Provider credentials
-remain lazy: building the registry, listing
-models, and executing a local-only request do not read them. An explicit
-readiness request resolves a provider credential only when that provider's
-bounded probe cache expires.
+The inbound client secrets and enabled local-member secrets resolve at startup
+and on reload. Cloud provider credentials remain lazy: building the registry,
+listing models, and executing `local_only` traffic never resolve them.
 
 An HTTP provider accepts exactly one of:
 
 - `api_key_env`; or
-- `api_key_command`, a literal argv without shell parsing.
+- `api_key_command`, a literal argv without shell interpretation.
 
-Credential commands accept no more than 32 arguments, 4 KiB per argument, or
-16 KiB total, and reject empty arguments and control characters. They run with
-a cleared environment plus `PATH`, null stdin and stderr, piped stdout,
-process-kill-on-drop, a five-second timeout, and a 4 KiB output limit. Output
-must be non-empty visible ASCII without whitespace.
+Both `api_key_command` and `quota.command` accept bounded argv without control
+characters and run in an isolated process group (`ProcessGroup`) with a cleared
+environment plus a narrow allowlist, null stdin/stderr, piped stdout, timeout,
+kill-on-drop, and strict output size caps. Credentials are cached for five
+minutes and discarded immediately on upstream 401, 403, or 407.
 
-Do not point credential commands at general-purpose shells or scripts whose
-output includes logs.
+## Local-only disclosure & connect-time DNS/IP guard
 
-## Local-only disclosure boundary
+Routes declared `local_only`, clients with `privacy = "local_only"`, and
+requests carrying `X-Octoroute-Privacy: local-only` strip all provider tiers
+before admission. Local-only requests never resolve provider credentials, run
+provider commands, or contact external endpoints.
 
-Routes declared `local_only` cannot reference providers. The request header
-`X-Octoroute-Privacy: local-only` narrows any other route to local pools before
-admission.
+All local pool traffic runs over a dedicated pooled rustls HTTP client whose
+`LocalDnsResolver` validates every resolved IP address at connect time against
+loopback, RFC 1918 private space, link-local, IPv6 ULA, and explicitly
+configured `server.trusted_local_cidrs` (for example `100.64.0.0/10` for
+Tailscale). Hostnames (including homelab DNS names over HTTPS with optional
+`server.local_ca_cert_path`) are permitted only when every resolved address
+falls inside the trusted local boundary, blocking DNS rebinding to public IPs.
 
-Local-only requests do not:
+## Provider transport & OpenRouter policy
 
-- resolve provider environment variables;
-- run provider credential commands;
-- contact provider endpoints;
-- invoke HTTP or Codex provider adapters;
-- fall back to cloud after local failure.
+External HTTP providers require absolute HTTPS endpoints without embedded
+credentials, queries, or fragments, and upstream redirects are refused so custom
+headers (`x-api-key`) can never cross origins.
 
-A cloud-only route combined with the header is rejected directly.
+`profile = "open_router_auto"` enforces the server-owned `auto-router` plugin
+(`cost_tier = "low"`) and strips client-controlled steering fields
+(`allowed_models`, `excluded_models`, `cost_quality_tradeoff`, `enabled`,
+`pin_model`).
 
-## Provider transport
+## Zero prompt logging & bounded state
 
-External HTTP providers require absolute HTTPS endpoints without URL
-credentials, queries, or fragments. OpenAI-compatible providers use bearer
-authentication; Anthropic-compatible providers use `x-api-key` plus a pinned
-`anthropic-version`. Credentials are applied only to a selected request or a
-body-free expired readiness probe.
+Errors, structured logs, Prometheus labels, and SQLite tables omit:
 
-Each provider has a separate concurrency semaphore, request timeout, probe
-timeout, and cached readiness state. Unsupported request features fail as
-`incompatible` before credential resolution or external prompt disclosure.
+- prompt text and message content;
+- model completions and tool arguments/outputs;
+- inbound and upstream credentials;
+- credential-command and quota-command raw output;
+- arbitrary upstream error bodies.
 
-The OpenRouter profile owns the Auto Router plugin's policy. It removes the
-client-controlled steering fields `allowed_models`, `excluded_models`, the
-deprecated `cost_quality_tradeoff`, `enabled`, and `pin_model`, and it
-overwrites `cost_tier` with the server policy value (`cost_tier = "low"`).
-A client therefore cannot narrow the model set, switch the policy off, pin a
-model named in its own conversation history, or change the cost band.
-
-## Request and response safety
-
-Inbound headers, bodies, virtual model identifiers, rate, and concurrency are
-bounded before routing. Configured physical model identifiers, credential
-argv, upstream deadlines, and member/provider semaphore sizes are also bounded.
-Malformed content shapes are not treated as safe local capabilities.
-
-Upstream responses are stopped before commitment until the first body chunk is
-available. Fallback can occur only within the configured closed trigger set and
-only before client-visible bytes. Safe response headers are allowlisted; hop-by-
-hop, cookie, and arbitrary provider headers are not forwarded.
-
-Errors and logs omit:
-
-- request bodies and message content;
-- bearer and provider credentials;
-- credential-command output;
-- arbitrary provider response bodies;
-- unbounded client identifiers.
-
-## Operational hardening
-
-- Run as a dedicated unprivileged account.
-- Restrict configuration and `.env` permissions.
-- Allow outbound access only to configured endpoints, enforced at the network.
-  Octoroute's HTTP client sets `no_proxy`, so proxy environment variables do
-  not constrain it; the Codex child inherits them and is constrained by them.
-- Keep local llama.cpp services on a private network and use member bearer keys
-  when that boundary is shared.
-- Rotate a compromised provider key at the provider, update the environment,
-  and restart Octoroute.
-- Monitor authentication, admission, and upstream failure logs without enabling
-  body logging in surrounding proxies.
+The SQLite `usage_events` table stores only timestamps, validated route/target/
+client identifiers, optional bounded `lease_id`/`job_id`, HTTP status, latency,
+and integer token counts, pruned automatically by `server.usage_retention_days`.
 
 ## Codex CLI isolation
 
-The Codex adapter never reads or stores ChatGPT account tokens. It inherits only
-an allowlist needed for CLI discovery, the account home, locale, certificates,
-and proxies, then drops `OCTOROUTE_*` and names containing API-key, token,
-secret, password, credential, or auth markers. `forced_login_method` is pinned to
-`chatgpt`, and readiness validates that mode through `doctor --json`.
+The one-shot `codex_cli` adapter inherits only a narrow environment allowlist
+(dropping `OCTOROUTE_*` and secret/token/auth variables), pins
+`forced_login_method = "chatgpt"`, runs in a temporary empty directory with
+`--sandbox read-only`, `--ephemeral`, `--ignore-user-config`, `-a never`, six
+`--disable` flags, `project_doc_max_bytes=0`, process-group termination, and
+bounded file-backed capture.
 
-Each request uses a new temporary workspace and invokes the CLI non-interactively
-with ephemeral state, user configuration and rules ignored, approval disabled,
-and a read-only sandbox. Shell/exec tools, web search, apps, hooks, memories,
-and subagents are disabled. Stdin, stdout, stderr, event-line size, lifecycle,
-wall time, and the final response schema are bounded. Any violation fails before
-client commitment and can fall forward only under `precommit_failure`.
+## Operational hardening
 
-The supplied systemd profile isolates ChatGPT-managed CLI state under
-`/var/lib/octoroute/codex` through `CODEX_HOME`; `ProtectHome=true` prevents an
-accidental dependency on other home-directory state.
-
-`GET /health/ready` is intentionally unauthenticated for orchestrators but can
-resolve provider credentials or run the Codex diagnostic after cache expiry.
-Expose it only on trusted operator networks; it never sends chat content.
+- Bind to `127.0.0.1` on workstations (`config.laptop.toml`) or front
+  non-loopback listeners with TLS and network ACLs.
+- Give worker processes only an `inference`-role key (never `admin` or
+  upstream provider keys) so a leaked worker environment cannot access provider
+  secrets or alter gateway quotas/overrides.
+- Restrict permissions on `config.toml`, `.env`, and `octoroute-state.sqlite`.
+- Restrict network access to `/health/ready` on trusted operator networks.

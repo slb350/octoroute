@@ -1,4 +1,4 @@
-//! Octoroute v3 inference-fabric primitives and executable runtime.
+//! Octoroute v4 session-, capacity-, and quota-aware inference fabric.
 
 mod anthropic;
 mod bounded_response;
@@ -8,36 +8,57 @@ mod http;
 mod http_support;
 mod local_pool;
 mod metrics;
+mod net_guard;
 mod policy;
 mod process_group;
 mod provider;
+mod queue;
+mod quota;
+mod resource_group;
 mod service;
+mod state;
+mod time_util;
 mod transport;
 mod unknown_types;
+mod usage_tap;
 
 // Exactly `#[cfg(test)]`: cargo-mutants treats only that literal gate as test
 // scaffolding, so a compound one leaves the helpers below mutated and reported
 // as production survivors. The Unix bound lives inside the module.
 #[cfg(test)]
+mod quota_tests;
+#[cfg(test)]
 mod test_support;
+#[cfg(test)]
+mod usage_tap_tests;
 
 pub use config::{
-    FABRIC_CONFIG_VERSION, FabricConfig, FabricConfigError, FabricObservabilityConfig,
-    FabricServerConfig, FallbackTrigger, LocalCapability, LocalMemberConfig, LocalPoolConfig,
-    PoolStrategy, ProviderConfig, ProviderCredentialConfig, ProviderKind, ProviderProfile,
-    ProviderProtocol, ProviderRuntimeConfig, ReasoningEffort, RoutePrivacy, RouteTarget,
-    VirtualRoute,
+    ClientConfig, ContextAdmissionMode, FABRIC_CONFIG_VERSION, FabricConfig, FabricConfigError,
+    FabricObservabilityConfig, FabricServerConfig, FallbackTrigger, LocalCapability,
+    LocalMemberConfig, LocalPoolConfig, LocalProbeMode, PinPolicy, PoolStrategy, ProviderConfig,
+    ProviderCredentialConfig, ProviderKind, ProviderProfile, ProviderProtocol, ProviderQuotaConfig,
+    ProviderRuntimeConfig, QuotaSqueezeStep, QuotaStalePolicy, QuotaWindowConfig, ReasoningEffort,
+    RoutePrivacy, RouteTarget, RouteTier, TierStrategy, VirtualRoute,
 };
-pub use http::fabric_gateway_app;
+pub use http::{fabric_gateway_app, fabric_gateway_app_from_arc};
 pub use local_pool::{
     LlamaCppPool, LlamaCppPoolBuildError, PoolAdmissionOutcome, PoolAdmissionState, PoolLease,
 };
-pub use policy::{FabricRouteError, PrivacyDirective, PrivacyDirectiveError, RoutePlan};
+pub use net_guard::{IpCidr, IpCidrParseError, LocalClientBuildError, LocalIpPolicy};
+pub use policy::{
+    FabricRouteError, PrivacyDirective, PrivacyDirectiveError, RequestDirectives,
+    RequestDirectivesError, RoutePlan,
+};
 pub use provider::{
     ProviderAdmissionOutcome, ProviderAdmissionState, ProviderLease, ProviderRegistry,
     ProviderRegistryBuildError, ProviderRequestError,
 };
-pub use service::{FabricGatewayService, FabricGatewayServiceBuildError, FabricReadiness};
+pub use queue::RoutePriority;
+pub use resource_group::ResourceGroupConfig;
+pub use service::{
+    FabricGatewayService, FabricGatewayServiceBuildError, FabricReadiness, ReloadError,
+};
+pub use state::{StateStore, StateStoreError};
 pub use transport::{
     FabricTransport, FabricTransportError, FabricUpstreamTransport, PreparedUpstreamResponse,
 };
