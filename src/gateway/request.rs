@@ -9,6 +9,28 @@ use thiserror::Error;
 
 const MAX_VIRTUAL_MODEL_BYTES: usize = 128;
 
+/// Inbound inference wire protocol accepted by Octoroute.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum InboundProtocol {
+    /// `POST /v1/chat/completions`
+    #[default]
+    ChatCompletions,
+    /// `POST /v1/messages` (Anthropic native passthrough)
+    AnthropicMessages,
+    /// `POST /v1/responses` (OpenAI Responses native passthrough)
+    OpenAiResponses,
+}
+
+impl InboundProtocol {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ChatCompletions => "chat_completions",
+            Self::AnthropicMessages => "anthropic_messages",
+            Self::OpenAiResponses => "open_ai_responses",
+        }
+    }
+}
+
 /// A feature inferred from the request envelope without rewriting messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RequestFeature {
@@ -22,10 +44,12 @@ pub enum RequestFeature {
     UnsupportedContent,
 }
 
-/// Bounded chat request retaining both original bytes and parsed JSON.
+/// Bounded inference request retaining both original bytes and parsed JSON.
 pub struct GatewayRequest {
     body: Map<String, Value>,
     model: String,
+    protocol: InboundProtocol,
+    raw_len: usize,
     features: OnceLock<BTreeSet<RequestFeature>>,
 }
 
@@ -37,14 +61,23 @@ impl std::fmt::Debug for GatewayRequest {
         formatter
             .debug_struct("GatewayRequest")
             .field("model", &self.model)
+            .field("protocol", &self.protocol)
             .field("body", &"[REDACTED]")
             .finish()
     }
 }
 
 impl GatewayRequest {
-    /// Parse the minimum envelope Octoroute needs for routing.
+    /// Parse an OpenAI Chat Completions request envelope.
     pub fn parse(bytes: &[u8]) -> Result<Self, GatewayRequestError> {
+        Self::parse_for_protocol(bytes, InboundProtocol::ChatCompletions)
+    }
+
+    /// Parse the minimum request envelope for `protocol`.
+    pub fn parse_for_protocol(
+        bytes: &[u8],
+        protocol: InboundProtocol,
+    ) -> Result<Self, GatewayRequestError> {
         let value: Value =
             serde_json::from_slice(bytes).map_err(|error| GatewayRequestError::Json {
                 line: error.line(),
@@ -66,10 +99,19 @@ impl GatewayRequest {
             })?
             .to_string();
 
-        body.get("messages")
-            .and_then(Value::as_array)
-            .filter(|messages| !messages.is_empty())
-            .ok_or_else(|| invalid("messages", "must be a non-empty array"))?;
+        match protocol {
+            InboundProtocol::ChatCompletions | InboundProtocol::AnthropicMessages => {
+                body.get("messages")
+                    .and_then(Value::as_array)
+                    .filter(|messages| !messages.is_empty())
+                    .ok_or_else(|| invalid("messages", "must be a non-empty array"))?;
+            }
+            InboundProtocol::OpenAiResponses => match body.get("input") {
+                Some(Value::String(text)) if !text.is_empty() => {}
+                Some(Value::Array(items)) if !items.is_empty() => {}
+                _ => return Err(invalid("input", "must be a non-empty string or array")),
+            },
+        }
 
         match body.get("stream") {
             None | Some(Value::Null | Value::Bool(_)) => {}
@@ -79,8 +121,15 @@ impl GatewayRequest {
         Ok(Self {
             body,
             model,
+            protocol,
+            raw_len: bytes.len(),
             features: OnceLock::new(),
         })
+    }
+
+    /// Inbound protocol that parsed this request.
+    pub fn protocol(&self) -> InboundProtocol {
+        self.protocol
     }
 
     /// Requested model identifier.
@@ -179,9 +228,10 @@ impl GatewayRequest {
         overrides: &[(&'static str, FieldOverride<'_>)],
     ) -> Result<Bytes, GatewayRequestError> {
         let patched = self.patched_body(model, overrides)?;
-        serde_json::to_vec(&patched)
-            .map(Bytes::from)
-            .map_err(|_| GatewayRequestError::Serialization)
+        let mut buffer = Vec::with_capacity(self.raw_len.saturating_add(128));
+        serde_json::to_writer(&mut buffer, &patched)
+            .map_err(|_| GatewayRequestError::Serialization)?;
+        Ok(Bytes::from(buffer))
     }
 
     /// Borrow a zero-clone `Serialize` view of the request with `"model"`
@@ -469,5 +519,52 @@ fn invalid(field: impl Into<String>, message: impl Into<String>) -> GatewayReque
     GatewayRequestError::Invalid {
         field: field.into(),
         message: message.into(),
+    }
+}
+
+#[cfg(test)]
+mod responses_tests {
+    use super::*;
+
+    #[test]
+    fn responses_protocol_accepts_non_empty_string_or_array_input_and_rejects_empty() {
+        assert_eq!(
+            InboundProtocol::ChatCompletions.as_str(),
+            "chat_completions"
+        );
+        assert_eq!(
+            InboundProtocol::AnthropicMessages.as_str(),
+            "anthropic_messages"
+        );
+        assert_eq!(
+            InboundProtocol::OpenAiResponses.as_str(),
+            "open_ai_responses"
+        );
+        let str_req = GatewayRequest::parse_for_protocol(
+            br#"{"model":"cloud-sota","input":"hello"}"#,
+            InboundProtocol::OpenAiResponses,
+        )
+        .expect("non-empty string input");
+        assert_eq!(str_req.protocol(), InboundProtocol::OpenAiResponses);
+
+        let arr_req = GatewayRequest::parse_for_protocol(
+            br#"{"model":"cloud-sota","input":[{"role":"user","content":"hello"}]}"#,
+            InboundProtocol::OpenAiResponses,
+        )
+        .expect("non-empty array input");
+        assert_eq!(arr_req.protocol(), InboundProtocol::OpenAiResponses);
+
+        for invalid_body in [
+            br#"{"model":"cloud-sota","input":""}"#.as_slice(),
+            br#"{"model":"cloud-sota","input":[]}"#.as_slice(),
+            br#"{"model":"cloud-sota","input":123}"#.as_slice(),
+        ] {
+            let err =
+                GatewayRequest::parse_for_protocol(invalid_body, InboundProtocol::OpenAiResponses)
+                    .expect_err("empty or invalid input must fail");
+            assert!(
+                matches!(err, GatewayRequestError::Invalid { ref field, .. } if field == "input")
+            );
+        }
     }
 }

@@ -1,5 +1,11 @@
-//! Validated static configuration for the v3 inference fabric.
+//! Validated static configuration for the v4 inference fabric.
 
+use super::{
+    net_guard::{IpCidr, LocalIpPolicy},
+    queue::RoutePriority,
+    resource_group::ResourceGroupConfig,
+};
+use crate::gateway::auth::ClientRole;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -10,73 +16,115 @@ use std::{
 use thiserror::Error;
 
 /// The only configuration version accepted by this parser.
-pub const FABRIC_CONFIG_VERSION: i64 = 3;
+pub const FABRIC_CONFIG_VERSION: i64 = 4;
 
 /// Capabilities which may be admitted to a local inference pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LocalCapability {
-    /// OpenAI chat-completion messages.
     Chat,
-    /// Incremental SSE responses.
     Stream,
-    /// OpenAI tool definitions and calls.
     Tools,
-    /// JSON object or JSON schema output.
     StructuredOutput,
-    /// Image content blocks.
     ImageInput,
-    /// Audio content blocks.
     AudioInput,
-    /// Video content blocks.
     VideoInput,
-    /// Reasoning controls or reasoning content.
     Reasoning,
 }
 
-/// Fully validated v3 inference-fabric configuration.
+/// Fully validated v4 inference-fabric configuration.
 #[derive(Debug, Clone)]
 pub struct FabricConfig {
-    /// Listener and inbound-authentication settings.
+    /// Listener, state database, local trust CIDRs, and scoped client keys.
     pub server: FabricServerConfig,
+    /// Shared hardware concurrency/lane groups keyed by stable name.
+    pub resource_groups: BTreeMap<String, ResourceGroupConfig>,
     /// Local inference pools keyed by stable name.
     pub local_pools: BTreeMap<String, LocalPoolConfig>,
-    /// Cloud and subscription-backed providers keyed by stable name.
+    /// Cloud, CLI, and external-managed providers keyed by stable name.
     pub providers: BTreeMap<String, ProviderConfig>,
-    /// Virtual-model routes keyed by the OpenAI `model` value.
+    /// Virtual-model routes keyed by the OpenAI/Anthropic `model` value.
     pub routes: BTreeMap<String, VirtualRoute>,
     /// Route used when a caller requests `model: auto`.
     pub default_model: String,
-    /// Logging settings retained for the v3 runtime.
+    /// Logging settings retained for the runtime.
     pub observability: FabricObservabilityConfig,
 }
 
 impl FabricConfig {
-    /// Parse and validate a complete v3 configuration document.
+    /// Parse and validate a complete v4 configuration document.
     pub fn from_toml(input: &str) -> Result<Self, FabricConfigError> {
         let raw: RawFabricConfig =
             toml::from_str(input).map_err(|error| safe_parse_error(input, error))?;
         raw.validate()
     }
+
+    /// Build the connect-time local IP policy derived from `server.trusted_local_cidrs`.
+    pub fn local_ip_policy(&self) -> LocalIpPolicy {
+        LocalIpPolicy::new(self.server.trusted_local_cidrs.clone())
+    }
 }
 
-/// Validated inbound server settings shared by every route.
+/// Validated static client credential configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientConfig {
+    pub name: String,
+    pub api_key_env: String,
+    pub role: ClientRole,
+    pub allowed_routes: Option<BTreeSet<String>>,
+    pub force_local_only: bool,
+    pub requests_per_minute: Option<u32>,
+}
+
+/// Validated inbound server settings shared across routes.
 #[derive(Debug, Clone)]
 pub struct FabricServerConfig {
     pub host: IpAddr,
     pub port: u16,
-    pub api_key_env: String,
+    pub clients: Vec<ClientConfig>,
     pub max_request_bytes: usize,
     pub request_body_timeout_ms: u64,
     pub max_header_bytes: usize,
     pub max_in_flight: usize,
     pub requests_per_minute: u32,
+    pub state_db: String,
+    pub usage_retention_days: u32,
+    pub default_lease_ttl_s: u64,
+    pub trusted_local_cidrs: Vec<IpCidr>,
+    pub local_ca_cert_path: Option<String>,
 }
 
-/// Logging settings for the v3 runtime.
+/// Logging settings for the runtime.
 #[derive(Debug, Clone)]
 pub struct FabricObservabilityConfig {
     pub log_level: String,
+}
+
+/// Local server probing protocol.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalProbeMode {
+    /// Strict llama.cpp probes: `/health`, `/slots?fail_on_no_slot=1`, `/v1/chat/completions/input_tokens`.
+    #[default]
+    LlamaCpp,
+    /// Strata local server: `/health`, optional `/v1/status`, OpenAI chat completions.
+    Strata,
+    /// oMLX local server: `/health`, optional `/v1/status`, OpenAI chat completions.
+    Omlx,
+    /// Generic OpenAI-compatible local server (`/v1/models` or custom health path).
+    OpenAiCompatible,
+}
+
+/// How local context windows are checked before dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextAdmissionMode {
+    /// Exact tokenization via llama.cpp `/v1/chat/completions/input_tokens`.
+    Exact,
+    /// Conservative UTF-8 byte-ratio estimate (`ceil(bytes / 3) + output + safety`).
+    Estimate,
+    /// Skip pre-dispatch input token estimation (still checks output + safety < window).
+    Skip,
 }
 
 /// A pool of equivalent local inference servers.
@@ -84,29 +132,36 @@ pub struct FabricObservabilityConfig {
 pub struct LocalPoolConfig {
     pub name: String,
     pub enabled: bool,
+    pub probe_mode: LocalProbeMode,
+    pub health_path: String,
+    pub status_path: Option<String>,
+    pub context_admission: ContextAdmissionMode,
     pub model: String,
     pub model_revision: String,
     pub context_window: u32,
     pub context_safety_tokens: u32,
     pub default_max_output_tokens: u32,
     pub timeout_ms: u64,
-    /// Deadline for one `/v1/chat/completions/input_tokens` call.
-    ///
-    /// Tokenizing a prompt near the request-size ceiling on a busy server takes
-    /// materially longer than a `/health` or `/slots` probe, so this has its own
-    /// budget rather than sharing the fixed probe deadline.
     pub token_count_timeout_ms: u64,
-    /// Optional deadline for the first upstream body byte.
-    ///
-    /// `timeout_ms` covers the whole response, which is legitimately long for a
-    /// large generation. Without a separate first-byte bound a hung member holds
-    /// its member permit and the inbound permit for that entire window before
-    /// the route can fall forward. Left unset, Octoroute invents no deadline.
     pub first_byte_timeout_ms: Option<u64>,
+    pub queue_timeout_ms: u64,
+    pub max_queue_depth: usize,
     pub capabilities: BTreeSet<LocalCapability>,
     pub strategy: PoolStrategy,
     pub default_reasoning_effort: ReasoningEffort,
     pub members: Vec<LocalMemberConfig>,
+}
+
+impl LocalPoolConfig {
+    /// Aggregate maximum concurrent pinned lanes across all enabled members.
+    pub fn total_max_active_sessions(&self) -> usize {
+        self.members
+            .iter()
+            .filter(|m| m.enabled)
+            .map(|m| m.max_active_sessions)
+            .sum::<usize>()
+            .max(1)
+    }
 }
 
 /// One independently admitted local inference endpoint.
@@ -116,7 +171,9 @@ pub struct LocalMemberConfig {
     pub enabled: bool,
     pub base_url: Url,
     pub api_key_env: Option<String>,
+    pub resource_group: Option<String>,
     pub max_in_flight: usize,
+    pub max_active_sessions: usize,
     pub priority: u16,
 }
 
@@ -129,31 +186,76 @@ pub enum PoolStrategy {
     LeastLoaded,
 }
 
-/// A cloud API or locally installed subscription-backed executable.
+/// Behavior when a provider's quota snapshot is missing or older than `stale_after_s`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaStalePolicy {
+    /// Keep admitting traffic while marking readiness `degraded` and incrementing the stale gauge.
+    #[default]
+    FailOpen,
+    /// Refuse new admissions until a fresh quota snapshot arrives.
+    FailClosed,
+}
+
+/// Time-before-reset cap relaxation step.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuotaSqueezeStep {
+    pub before_reset_hours: f64,
+    pub admit_cap_pct: f64,
+    pub hard_cap_pct: f64,
+}
+
+/// Budget policy for one named subscription quota window (e.g., `5h`, `weekly`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuotaWindowConfig {
+    pub name: String,
+    pub admit_cap_pct: f64,
+    pub hard_cap_pct: f64,
+    pub squeeze: Vec<QuotaSqueezeStep>,
+}
+
+/// Quota polling, staleness, and cap settings for one provider.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProviderQuotaConfig {
+    pub command: Option<Vec<String>>,
+    pub poll_interval_s: u64,
+    pub stale_after_s: u64,
+    pub on_stale: QuotaStalePolicy,
+    pub windows: Vec<QuotaWindowConfig>,
+}
+
+impl Default for ProviderQuotaConfig {
+    fn default() -> Self {
+        Self {
+            command: None,
+            poll_interval_s: validation::DEFAULT_QUOTA_POLL_INTERVAL_S,
+            stale_after_s: validation::DEFAULT_QUOTA_STALE_AFTER_S,
+            on_stale: QuotaStalePolicy::FailOpen,
+            windows: Vec::new(),
+        }
+    }
+}
+
+/// A cloud API, locally installed subscription CLI, or tracked external CLI lane.
 #[derive(Debug, Clone)]
 pub struct ProviderConfig {
     pub name: String,
     pub enabled: bool,
-    /// Which runtime this provider uses, and the fields only that runtime has.
-    ///
-    /// The validator has always enforced a sum type here: an `http` provider
-    /// must have an endpoint, a protocol, and exactly one credential source; a
-    /// `codex_cli` provider must have an executable and none of those. Encoding
-    /// it as a product of `Option`s meant the runtime had to recover the
-    /// discriminant with `expect`, including on the request path.
     pub runtime: ProviderRuntimeConfig,
     pub model: String,
     pub max_in_flight: usize,
+    pub max_active_sessions: usize,
     pub timeout_ms: u64,
-    /// Optional deadline for the first upstream body byte. See
-    /// [`LocalPoolConfig::first_byte_timeout_ms`].
     pub first_byte_timeout_ms: Option<u64>,
+    pub queue_timeout_ms: u64,
+    pub max_queue_depth: usize,
     pub readiness_ttl_ms: u64,
     pub readiness_timeout_ms: u64,
     pub reasoning_effort: Option<ReasoningEffort>,
     pub temperature: Option<f64>,
     pub max_tokens: Option<u32>,
     pub profile: ProviderProfile,
+    pub quota: ProviderQuotaConfig,
 }
 
 /// The runtime-specific half of a provider, as the validator enforces it.
@@ -165,16 +267,18 @@ pub enum ProviderRuntimeConfig {
         protocol: ProviderProtocol,
         credential: ProviderCredentialConfig,
     },
-    /// A locally installed, subscription-backed Codex CLI.
+    /// A locally installed, subscription-backed Codex CLI (one-shot headless tasks).
     CodexCli { executable: String },
+    /// A non-proxied native CLI lane tracked for leases, quotas, and placement.
+    ExternalManaged,
 }
 
 impl ProviderRuntimeConfig {
-    /// The declared kind, for metrics and configuration reporting.
     pub const fn kind(&self) -> ProviderKind {
         match self {
             Self::Http { .. } => ProviderKind::Http,
             Self::CodexCli { .. } => ProviderKind::CodexCli,
+            Self::ExternalManaged => ProviderKind::ExternalManaged,
         }
     }
 }
@@ -182,38 +286,44 @@ impl ProviderRuntimeConfig {
 /// Where a provider's credential comes from. Exactly one source, never both.
 #[derive(Debug, Clone)]
 pub enum ProviderCredentialConfig {
-    /// Name of an environment variable holding the credential.
     Environment(String),
-    /// Argv of a command whose stdout is the credential.
     Command(Vec<String>),
 }
 
 /// Concrete execution path for a provider.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderKind {
-    /// An HTTP API whose wire protocol is configured separately.
     Http,
-    /// The installed Codex CLI using ChatGPT-managed authentication.
     CodexCli,
+    ExternalManaged,
 }
 
 /// HTTP wire protocol used by a provider.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderProtocol {
     OpenAi,
+    OpenAiResponses,
     Anthropic,
 }
 
-/// Request-shaping profile applied by the eventual provider adapter.
+impl ProviderProtocol {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAi => "open_ai",
+            Self::OpenAiResponses => "open_ai_responses",
+            Self::Anthropic => "anthropic",
+        }
+    }
+}
+
+/// Request-shaping profile applied by the provider adapter.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderProfile {
-    /// Preserve caller fields except for the destination model.
     #[default]
     Passthrough,
-    /// Apply Octoroute-owned OpenRouter Auto policy fields.
     OpenRouterAuto,
 }
 
@@ -239,56 +349,140 @@ impl ReasoningEffort {
 }
 
 /// Privacy contract attached to a virtual-model route.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RoutePrivacy {
-    /// Every target must remain on the local network.
     LocalOnly,
-    /// Local targets are attempted first and cloud targets are allowed later.
     CloudAllowed,
-    /// Every target must be a cloud or subscription-backed provider.
     CloudOnly,
 }
 
-/// A validated virtual model and its ordered target chain.
+impl RoutePrivacy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LocalOnly => "local_only",
+            Self::CloudAllowed => "cloud_allowed",
+            Self::CloudOnly => "cloud_only",
+        }
+    }
+}
+
+/// Deterministic target ordering strategy within one route tier.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TierStrategy {
+    /// Try targets strictly in configured order.
+    #[default]
+    Ordered,
+    /// Prefer the eligible target with the highest effective quota headroom (`cap - used`).
+    MostHeadroom,
+    /// Prefer plans whose unused quota expires soonest (`headroom / hours_until_reset`).
+    SoonestResetHeadroom,
+    /// Spread active sessions evenly across equivalent plans/pools.
+    LeastLanes,
+}
+
+/// One ordered tier inside a virtual route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteTier {
+    pub strategy: TierStrategy,
+    pub targets: Vec<RouteTarget>,
+}
+
+/// Mid-session target switching policy for pinned sessions/leases.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PinPolicy {
+    /// Never switch provider, pool, or replica after Turn 1 / lease creation.
+    #[default]
+    Strict,
+    /// Allow failover only to another identical-revision member of the same local pool.
+    SameModelReplica,
+    /// Allow mid-session fallback solely when a local pool hits `context_overflow`.
+    AllowContextEscalation,
+}
+
+/// A validated virtual model and its tiered target chain.
 #[derive(Debug, Clone)]
 pub struct VirtualRoute {
     pub model: String,
     pub privacy: RoutePrivacy,
-    pub steps: Vec<RouteTarget>,
+    pub tiers: Vec<RouteTier>,
+    pub pin_policy: PinPolicy,
+    pub require_lease: bool,
+    pub priority: RoutePriority,
+    pub queue_timeout_ms: Option<u64>,
     pub default_reasoning_effort: ReasoningEffort,
     pub fallback_on: BTreeSet<FallbackTrigger>,
 }
 
-/// One step in a virtual-model route chain.
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl VirtualRoute {
+    /// Iterate over every configured target across tiers in declaration order.
+    pub fn all_targets(&self) -> impl Iterator<Item = &RouteTarget> {
+        self.tiers.iter().flat_map(|tier| tier.targets.iter())
+    }
+
+    /// Replace tiers with ordered local-then-provider tiers matching `targets`.
+    pub fn set_ordered_targets(&mut self, targets: Vec<RouteTarget>) {
+        let mut local = Vec::new();
+        let mut providers = Vec::new();
+        for target in targets {
+            match target {
+                RouteTarget::LocalPool(_) => local.push(target),
+                RouteTarget::Provider(_) => providers.push(target),
+            }
+        }
+        self.tiers.clear();
+        if !local.is_empty() {
+            self.tiers.push(RouteTier {
+                strategy: TierStrategy::Ordered,
+                targets: local,
+            });
+        }
+        if !providers.is_empty() {
+            self.tiers.push(RouteTier {
+                strategy: TierStrategy::Ordered,
+                targets: providers,
+            });
+        }
+    }
+}
+
+/// One target in a virtual-model tier.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RouteTarget {
     LocalPool(String),
     Provider(String),
+}
+
+impl RouteTarget {
+    pub fn key(&self) -> String {
+        match self {
+            Self::LocalPool(name) => format!("pool:{name}"),
+            Self::Provider(name) => format!("provider:{name}"),
+        }
+    }
 }
 
 impl FromStr for RouteTarget {
     type Err = FabricConfigError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        // The raw step is never interpolated into the error. It is unvalidated
-        // configuration text, and the safety contract keeps it out of logs and
-        // messages regardless of what an operator put there.
         const EXPECTED: &str = "must use `pool:<name>` or `provider:<name>`";
         let (kind, name) = value
             .split_once(':')
-            .ok_or_else(|| invalid("routing.routes.steps", EXPECTED))?;
-        validate_name("routing.routes.steps", name)?;
+            .ok_or_else(|| invalid("routing.routes.tiers.targets", EXPECTED))?;
+        validate_name("routing.routes.tiers.targets", name)?;
         match kind {
             "pool" => Ok(Self::LocalPool(name.to_string())),
             "provider" => Ok(Self::Provider(name.to_string())),
-            _ => Err(invalid("routing.routes.steps", EXPECTED)),
+            _ => Err(invalid("routing.routes.tiers.targets", EXPECTED)),
         }
     }
 }
 
-/// Conditions under which a route may continue to its next target.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+/// Conditions under which a route may continue to its next eligible target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FallbackTrigger {
     Busy,
@@ -297,20 +491,17 @@ pub enum FallbackTrigger {
     Incompatible,
     RateLimited,
     PrecommitFailure,
-    /// A provider rejected, or could not supply, its credential.
-    ///
-    /// Not in the default set: falling forward on it turns an expired key into
-    /// silently redirected traffic and spend, which an operator only discovers
-    /// on the bill.
+    BudgetExhausted,
+    /// Excluded from default fallback so an expired key never silently bills another provider.
     Unauthenticated,
 }
 
-/// Safe static v3 configuration failures.
+/// Safe static v4 configuration failures.
 #[derive(Debug, Error)]
 pub enum FabricConfigError {
-    #[error("invalid v3 TOML at line {line}, column {column}; values omitted")]
+    #[error("invalid v4 TOML at line {line}, column {column}; values omitted")]
     Parse { line: usize, column: usize },
-    #[error("unsupported Octoroute config version {0}; expected 3")]
+    #[error("unsupported Octoroute config version {0}; expected 4")]
     UnsupportedVersion(i64),
     #[error("invalid `{field}`: {message}")]
     Invalid { field: String, message: String },

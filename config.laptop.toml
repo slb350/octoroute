@@ -1,23 +1,32 @@
-# Octoroute v3 example for a gateway running on a client workstation.
+# Octoroute v4 example for a gateway running on a client workstation.
 # Provider secrets are loaded lazily when selected or on an expired readiness
 # probe from the ignored `.env` file beside this file.
 
-config_version = 3
+config_version = 4
 
 [server]
 host = "127.0.0.1"
 port = 8081
-api_key_env = "OCTOROUTE_API_KEY"
 max_request_bytes = 8388608
 max_header_bytes = 32768
 max_in_flight = 32
 requests_per_minute = 120
+state_db = "octoroute-state.sqlite"
+usage_retention_days = 30
+default_lease_ttl_s = 1800
+
+[[server.clients]]
+name = "default"
+api_key_env = "OCTOROUTE_API_KEY"
+role = "admin"
 
 [fabric]
 
 [[fabric.local_pools]]
 name = "workers"
 enabled = true
+probe_mode = "llama_cpp"
+context_admission = "exact"
 model = "local-model"
 model_revision = "example-local-revision"
 context_window = 65536
@@ -32,6 +41,7 @@ default_reasoning_effort = "medium"
 name = "local-model"
 base_url = "http://127.0.0.1:8080"
 max_in_flight = 1
+max_active_sessions = 1
 priority = 100
 
 [[fabric.providers]]
@@ -43,6 +53,7 @@ protocol = "open_ai"
 model = "openrouter/auto"
 api_key_env = "OPENROUTER_API_KEY"
 max_in_flight = 4
+max_active_sessions = 4
 timeout_ms = 1800000
 temperature = 0.2
 profile = "open_router_auto"
@@ -53,37 +64,66 @@ default_model = "auto-route"
 [[routing.routes]]
 model = "auto-route"
 privacy = "cloud_allowed"
-steps = ["pool:workers", "provider:openrouter"]
+pin_policy = "strict"
+priority = "normal"
 default_reasoning_effort = "medium"
-fallback_on = ["busy", "unhealthy", "context_overflow", "incompatible", "rate_limited", "precommit_failure"]
+fallback_on = ["busy", "unhealthy", "context_overflow", "incompatible", "rate_limited", "precommit_failure", "budget_exhausted"]
+
+[[routing.routes.tiers]]
+strategy = "ordered"
+targets = ["pool:workers"]
+
+[[routing.routes.tiers]]
+strategy = "ordered"
+targets = ["provider:openrouter"]
 
 [[routing.routes]]
 model = "worker"
 privacy = "local_only"
-steps = ["pool:workers"]
+pin_policy = "strict"
+priority = "normal"
 default_reasoning_effort = "medium"
 fallback_on = ["busy", "unhealthy", "context_overflow", "incompatible", "precommit_failure"]
+
+[[routing.routes.tiers]]
+strategy = "ordered"
+targets = ["pool:workers"]
 
 [[routing.routes]]
 model = "local"
 privacy = "local_only"
-steps = ["pool:workers"]
+pin_policy = "strict"
+priority = "normal"
 default_reasoning_effort = "medium"
 fallback_on = ["busy", "unhealthy", "context_overflow", "incompatible", "precommit_failure"]
+
+[[routing.routes.tiers]]
+strategy = "ordered"
+targets = ["pool:workers"]
 
 [[routing.routes]]
 model = "supervisor"
 privacy = "cloud_only"
-steps = ["provider:openrouter"]
+pin_policy = "strict"
+priority = "high"
 default_reasoning_effort = "xhigh"
-fallback_on = ["busy", "unhealthy", "rate_limited", "precommit_failure"]
+fallback_on = ["busy", "unhealthy", "rate_limited", "precommit_failure", "budget_exhausted"]
+
+[[routing.routes.tiers]]
+strategy = "ordered"
+targets = ["provider:openrouter"]
 
 [[routing.routes]]
 model = "cloud-sota"
 privacy = "cloud_only"
-steps = ["provider:openrouter"]
+pin_policy = "strict"
+priority = "high"
 default_reasoning_effort = "xhigh"
-fallback_on = ["busy", "unhealthy", "rate_limited", "precommit_failure"]
+fallback_on = ["busy", "unhealthy", "rate_limited", "precommit_failure", "budget_exhausted"]
+
+[[routing.routes.tiers]]
+strategy = "ordered"
+targets = ["provider:openrouter"]
 
 [observability]
 log_level = "info"

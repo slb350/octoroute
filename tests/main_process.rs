@@ -112,7 +112,13 @@ fn server_stays_running_until_sigterm_then_exits_cleanly() {
 
     let missing_codex = directory.path().join("missing-codex");
     assert!(!missing_codex.exists());
-    let config = isolated_config(server_port, unavailable_upstream_port, &missing_codex);
+    let state_db = directory.path().join("octoroute-state.sqlite");
+    let config = isolated_config(
+        server_port,
+        unavailable_upstream_port,
+        &missing_codex,
+        &state_db,
+    );
     let config_path = directory.path().join("octoroute.toml");
     fs::write(&config_path, config).expect("write process-test configuration");
 
@@ -243,12 +249,22 @@ fn ephemeral_port() -> u16 {
 }
 
 #[cfg(unix)]
-fn isolated_config(server_port: u16, upstream_port: u16, missing_codex: &Path) -> String {
+fn isolated_config(
+    server_port: u16,
+    upstream_port: u16,
+    missing_codex: &Path,
+    state_db: &Path,
+) -> String {
     let mut config = generate_config_template().to_owned();
     config = replace_required(
         config,
         "host = \"0.0.0.0\"\nport = 8081",
         &format!("host = \"127.0.0.1\"\nport = {server_port}"),
+    );
+    config = replace_required(
+        config,
+        "state_db = \"octoroute-state.sqlite\"",
+        &format!("state_db = {:?}", state_db.display().to_string()),
     );
     for member in [
         "192.168.1.20",

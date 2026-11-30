@@ -1,26 +1,37 @@
-//! Octoroute v3 inference-fabric executable.
+//! Octoroute v4 session-, capacity-, and quota-aware inference fabric executable.
 
 use clap::Parser;
 use octoroute::{
     cli::{Cli, Command, generate_config_template},
+    client::run_control_command,
     gateway::{
         env::{DotenvEnvironment, ProcessEnvironment},
-        fabric::{FabricConfig, FabricGatewayService, fabric_gateway_app},
+        fabric::{
+            FABRIC_CONFIG_VERSION, FabricConfig, FabricGatewayService, fabric_gateway_app_from_arc,
+        },
     },
     telemetry,
 };
-use std::{io::Write, net::SocketAddr, path::Path};
+use std::{io::Write, net::SocketAddr, path::Path, sync::Arc};
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
+    let config_path = Path::new(&cli.config);
     let result = match cli.command {
         Some(Command::Config { output }) => handle_config_command(output),
-        None => run_server(Path::new(&cli.config)).await,
+        Some(control) => {
+            run_control_command(
+                config_path,
+                cli.url.as_deref(),
+                cli.api_key_env.as_deref(),
+                cli.json,
+                control,
+            )
+            .await
+        }
+        None => run_server(config_path).await,
     };
-    // Every startup failure carries a written `#[error]` message. Returning the
-    // error from `main` would print its `Debug` form instead and make all of
-    // them unreachable from the CLI.
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
@@ -41,7 +52,7 @@ fn handle_config_command(output: Option<String>) -> Result<(), Box<dyn std::erro
         Some(path) => {
             let path = Path::new(&path);
             write_new_artifact(path, "configuration file", template.as_bytes())?;
-            eprintln!("Octoroute v3 configuration written to {}", path.display());
+            eprintln!("Octoroute v4 configuration written to {}", path.display());
             eprintln!(
                 "Add OCTOROUTE_API_KEY and credentials for enabled providers to {} or the process environment.",
                 path.parent()
@@ -77,22 +88,29 @@ async fn run_server(config_path: &Path) -> Result<(), Box<dyn std::error::Error>
     let input = std::fs::read_to_string(config_path)?;
     let config = FabricConfig::from_toml(&input)?;
     let address = SocketAddr::from((config.server.host, config.server.port));
-    // Telemetry starts before service construction so warnings emitted while
-    // building pools and the provider registry are not discarded.
     telemetry::init(&config.observability.log_level);
     let dotenv_path = config_path
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join(".env");
     let environment = DotenvEnvironment::from_optional_path(&dotenv_path, ProcessEnvironment)?;
-    let service = FabricGatewayService::from_config(config, environment)?;
-    let app = fabric_gateway_app(service);
+    let service = Arc::new(FabricGatewayService::from_config_path(
+        config,
+        environment,
+        config_path.to_path_buf(),
+        dotenv_path,
+    )?);
+    let reload_handle = spawn_sighup_reloader(Arc::clone(&service));
+    let app = fabric_gateway_app_from_arc(service);
 
-    tracing::info!(%address, config_version = 3, "starting Octoroute gateway");
-    tracing::info!("POST /v1/chat/completions");
-    tracing::info!("GET /v1/models");
-    tracing::info!("GET /health/live, /health/ready, /health");
-    tracing::info!("GET /metrics");
+    tracing::info!(
+        %address,
+        config_version = FABRIC_CONFIG_VERSION,
+        "starting Octoroute gateway"
+    );
+    tracing::info!("POST /v1/chat/completions, /v1/messages, /v1/responses");
+    tracing::info!("GET  /v1/models, /v1/budget, /v1/usage, /v1/leases");
+    tracing::info!("GET  /health/live, /health/ready, /health, /metrics");
 
     let listener = tokio::net::TcpListener::bind(address).await?;
     let (shutdown_started_tx, shutdown_started_rx) = tokio::sync::oneshot::channel();
@@ -100,10 +118,6 @@ async fn run_server(config_path: &Path) -> Result<(), Box<dyn std::error::Error>
         shutdown_signal().await;
         let _ = shutdown_started_tx.send(());
     });
-    // Graceful shutdown waits for in-flight responses, and an upstream deadline
-    // can be 30 minutes. Without a bound, one long generation holds the process
-    // past any service-manager stop timeout and it is killed anyway - after the
-    // supervisor has stopped waiting, which is the worst of both.
     if wait_for_server_shutdown(
         std::future::IntoFuture::into_future(serve),
         shutdown_started_rx,
@@ -116,14 +130,39 @@ async fn run_server(config_path: &Path) -> Result<(), Box<dyn std::error::Error>
             "graceful shutdown deadline elapsed with responses still in flight"
         );
     }
+    reload_handle.abort();
     tracing::info!("Octoroute shutdown complete");
     Ok(())
 }
 
-/// Longest the gateway waits for in-flight responses after a stop signal.
+fn spawn_sighup_reloader(
+    service: Arc<FabricGatewayService<octoroute::gateway::fabric::FabricTransport>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            let Ok(mut sighup) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+            else {
+                return;
+            };
+            while sighup.recv().await.is_some() {
+                tracing::info!("received SIGHUP; reloading Octoroute configuration");
+                if let Err(error) = service.reload_from_disk() {
+                    tracing::error!(%error, "SIGHUP configuration reload failed; keeping previous configuration");
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = service;
+            std::future::pending::<()>().await;
+        }
+    })
+}
+
 const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Wait for normal server completion, applying `grace` only after shutdown starts.
 async fn wait_for_server_shutdown<F, E>(
     serve: F,
     mut shutdown_started: tokio::sync::oneshot::Receiver<()>,
@@ -229,7 +268,7 @@ mod tests {
     }
 
     #[test]
-    fn handle_config_command_writes_parseable_v3_template() {
+    fn handle_config_command_writes_parseable_v4_template() {
         let directory = TempDir::new().expect("temporary directory");
         let path = directory.path().join("octoroute.toml");
 
@@ -237,7 +276,7 @@ mod tests {
 
         let contents = fs::read_to_string(&path).expect("read generated configuration");
         assert_eq!(contents, generate_config_template());
-        let config = FabricConfig::from_toml(&contents).expect("valid v3 configuration");
+        let config = FabricConfig::from_toml(&contents).expect("valid v4 configuration");
         assert_eq!(config.default_model, "auto-route");
     }
 

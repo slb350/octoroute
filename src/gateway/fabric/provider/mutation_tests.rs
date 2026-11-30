@@ -192,7 +192,13 @@ async fn admitted_lease_reports_the_configured_destination_model() {
     }));
 
     let outcome = registry
-        .try_admit("zai", &request, ReasoningEffort::Medium)
+        .try_admit(
+            "zai",
+            &request,
+            ReasoningEffort::Medium,
+            RoutePriority::Normal,
+            None,
+        )
         .await
         .expect("provider admission");
     let ProviderAdmissionOutcome::Admitted(lease) = outcome else {
@@ -219,7 +225,13 @@ async fn adapter_incompatibility_is_an_admission_state_for_each_protocol() {
 
     for (provider, request) in [("kimi", &anthropic_request), ("codex", &codex_request)] {
         let outcome = registry
-            .try_admit(provider, request, ReasoningEffort::Medium)
+            .try_admit(
+                provider,
+                request,
+                ReasoningEffort::Medium,
+                RoutePriority::Normal,
+                None,
+            )
             .await
             .expect("provider admission");
         assert!(
@@ -254,4 +266,76 @@ fn adapter_build_errors_distinguish_caller_incompatibility_from_gateway_failure(
         classify_codex_build_error(codex::CodexAdapterError::Missing),
         Err(ProviderRequestError::Codex)
     ));
+}
+
+#[tokio::test]
+async fn registry_in_flight_tracks_http_and_codex_leases_and_native_body_handles_null_max_tokens() {
+    let config = config();
+    let registry = registry(&config);
+    assert_eq!(registry.in_flight("zai"), 0);
+    assert_eq!(registry.in_flight("codex"), 0);
+    assert_eq!(registry.in_flight("missing"), 0);
+
+    let req = request(json!({
+        "model": "auto-route",
+        "messages": [{"role": "user", "content": "hello"}]
+    }));
+    let ProviderAdmissionOutcome::Admitted(http_lease) = registry
+        .try_admit(
+            "zai",
+            &req,
+            ReasoningEffort::Medium,
+            RoutePriority::Normal,
+            None,
+        )
+        .await
+        .expect("http admit")
+    else {
+        panic!("zai must admit");
+    };
+    assert_eq!(http_lease.protocol_label(), "open_ai");
+    assert_eq!(registry.in_flight("zai"), 1);
+    drop(http_lease);
+    assert_eq!(registry.in_flight("zai"), 0);
+
+    let ProviderAdmissionOutcome::Admitted(codex_lease) = registry
+        .try_admit(
+            "codex",
+            &req,
+            ReasoningEffort::Medium,
+            RoutePriority::Normal,
+            None,
+        )
+        .await
+        .expect("codex admit")
+    else {
+        panic!("codex must admit");
+    };
+    assert_eq!(codex_lease.protocol_label(), "codex_cli");
+    assert_eq!(registry.in_flight("codex"), 1);
+    drop(codex_lease);
+    assert_eq!(registry.in_flight("codex"), 0);
+
+    let kimi = &config.providers["kimi"];
+    let with_null = GatewayRequest::parse_for_protocol(
+        br#"{"model":"auto","messages":[{"role":"user","content":"hi"}],"max_tokens":null}"#,
+        InboundProtocol::AnthropicMessages,
+    )
+    .expect("native messages request");
+    let built_null: Value = serde_json::from_slice(
+        &build_anthropic_native_body(kimi, &with_null).expect("null max_tokens body"),
+    )
+    .expect("json");
+    assert_eq!(built_null["max_tokens"], kimi.max_tokens.expect("default"));
+
+    let with_explicit = GatewayRequest::parse_for_protocol(
+        br#"{"model":"auto","messages":[{"role":"user","content":"hi"}],"max_tokens":128}"#,
+        InboundProtocol::AnthropicMessages,
+    )
+    .expect("native messages request");
+    let built_explicit: Value = serde_json::from_slice(
+        &build_anthropic_native_body(kimi, &with_explicit).expect("explicit max_tokens body"),
+    )
+    .expect("json");
+    assert_eq!(built_explicit["max_tokens"], 128);
 }

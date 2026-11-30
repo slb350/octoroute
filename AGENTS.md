@@ -11,35 +11,47 @@ and metric-inventory tests read it from the crate root.
 
 ## Project overview
 
-Octoroute v3 is a Rust/Axum OpenAI-compatible gateway that routes each request
-along a configured chain of local llama.cpp pools and cloud or
-subscription-backed providers.
+Octoroute v4 is a Rust/Axum session-, capacity-, and quota-aware inference
+fabric that fronts local homelab pools (llama.cpp, Strata, oMLX, generic
+OpenAI-compatible), cloud/subscription HTTP providers (OpenAI Chat Completions,
+OpenAI Responses, Anthropic Messages), one-shot Codex CLI workers, and
+`external_managed` native CLI lanes (`pi` Codex, Claude Code) behind one
+authenticated gateway and embedded SQLite WAL state store.
 
 ```text
-Client -> Octoroute -> route steps in order
-                    -> local pool member (health, slot, token, context checks)
-                    -> HTTP provider (OpenAI or Anthropic protocol)
-                    -> Codex CLI provider (ChatGPT subscription)
+Client / Orchestrator -> Octoroute v4 (scoped auth, SQLite WAL state, live reload)
+                      -> Data plane: /v1/chat/completions, /v1/messages, /v1/responses
+                      -> Control plane: /v1/leases*, /v1/budget, /v1/usage, /v1/providers/*/quota|override, /v1/admin/reload
+                      -> Local pool member (llama.cpp / Strata / oMLX + shared resource_groups + connect-time IP guard)
+                      -> HTTP provider (OpenAI / OpenAI Responses / Anthropic native or translated)
+                      -> Codex CLI provider (one-shot ChatGPT subscription)
+                      -> external_managed provider (lane/quota/usage control plane for native CLIs)
 ```
 
-Routing is configuration. Octoroute never classifies a prompt to choose a
-destination; the client names a route and the route names its steps in
-preference order.
+Routing is configuration plus live capacity/quota state. Octoroute never
+classifies a prompt to choose a destination; callers name a virtual route and
+Octoroute resolves ordered tiers (`[[routing.routes.tiers]]`) while enforcing
+strict session pinning, quota hysteresis, reactive 429 cooldowns, and lane caps.
 
 ## Runtime contract
 
 - Rust edition 2024; MSRV 1.90.0. Development is pinned to 1.97.1 by
   `rust-toolchain.toml`; CI is authoritative for MSRV.
 - `Cargo.lock` is tracked because Octoroute ships a deployable binary.
-- `POST /v1/chat/completions` is the only inference endpoint.
-- `GET /v1/models` advertises `auto` plus every configured route.
-- `GET /health/live` is process liveness.
-- `GET /health/ready` and `/health` return aggregate readiness. The per-pool and
-  per-provider breakdown is returned only to an authenticated caller, and the
-  snapshot is cached because a readiness pass spawns `codex doctor` and sends
-  credentialed `/models` probes.
-- `GET /metrics` exposes the v3 Prometheus registry and requires the bearer.
-- Inference and metadata endpoints require the configured bearer credential.
+- Data plane endpoints: `POST /v1/chat/completions`, `POST /v1/messages`
+  (native Anthropic passthrough; accepts `Authorization: Bearer` or `x-api-key`),
+  `POST /v1/responses` (native OpenAI Responses passthrough), and `GET /v1/models`
+  (filtered by the authenticated client's `allowed_routes`).
+- Control plane endpoints (`orchestrator`+ role): `POST/GET /v1/leases`,
+  `GET/DELETE /v1/leases/{id}`, `POST /v1/leases/{id}/heartbeat`,
+  `GET /v1/budget`, `GET /v1/usage`, `PUT /v1/providers/{name}/quota`.
+- Admin endpoints (`admin` role): `PUT/DELETE /v1/providers/{name}/override`,
+  `POST /v1/admin/reload` (in addition to `SIGHUP`), `GET /metrics`.
+- `GET /health/live` is process liveness (`config_version: 4`).
+- `GET /health/ready` and `/health` return aggregate readiness (`ready`,
+  `degraded` when a target is unhealthy or a configured quota window is stale,
+  or `not_ready`). The per-pool and per-provider breakdown is returned only to
+  an `orchestrator`+ caller, and the snapshot is cached for 5 seconds.
 - Health endpoints are intentionally unauthenticated.
 
 ## Model intent
@@ -96,13 +108,24 @@ deterministic across members and must not be retried against them. Only 404 and
 request report `TokenCountUnavailable`.
 
 Fallback triggers are a closed set: `busy`, `unhealthy`, `context_overflow`,
-`incompatible`, `rate_limited`, `precommit_failure`, `unauthenticated`.
+`incompatible`, `rate_limited`, `precommit_failure`, `budget_exhausted`,
+`unauthenticated`.
 `unauthenticated` is **outside** the default set: an expired or missing
 credential must surface rather than silently reroute traffic and spend. It is
 honoured symmetrically at credential resolution and at a dispatch-time 401,
 403, or 407;
 an upstream 401 is never returned in a form a client reads as its own
 credential failing.
+
+Session pinning defaults to `pin_policy = "strict"`: once a session is bound
+(explicitly via `POST /v1/leases` or implicitly on Turn 1 via
+`X-Octoroute-Session`), Turns 2..N never silently switch provider or model.
+Existing pinned turns stay allowed between `admit_cap_pct` and `hard_cap_pct`
+(hysteresis) and fail closed with `X-Octoroute-Reset-At` / `Retry-After` once
+`hard_cap_pct` or a 429 cooldown is hit. Opt-in `pin_policy = "same_model_replica"`
+allows failing over across healthy members of the same local pool; opt-in
+`pin_policy = "allow_context_escalation"` allows one-way escalation on
+`context_overflow` and rebinds the lease.
 
 A terminal route error reports the rejection that governed the route, not the
 state of the last step tried.
@@ -132,8 +155,14 @@ state of the last step tried.
 - Refuse upstream redirects. The Anthropic protocol sends the credential in a
   custom `x-api-key` header, which reqwest does not strip across origins; a 3xx
   is a pre-commit failure.
-- One pooled rustls client is shared by local probes, local inference, and every
-  provider. Credentials are applied per request.
+- Two pooled rustls clients separate local and cloud trust boundaries: the local
+  client enforces a connect-time DNS/IP CIDR guard (loopback, RFC 1918,
+  link-local, ULA, and opt-in `trusted_local_cidrs`) with optional
+  `local_ca_cert_path`; the provider client serves HTTPS cloud upstreams.
+  Credentials are applied per request.
+- Passive token accounting taps non-streaming JSON and SSE streams in memory
+  (recording counts into SQLite and Prometheus without ever logging prompts or
+  completion text).
 
 ## Anthropic adapter contract
 
@@ -163,7 +192,10 @@ state of the last step tried.
   a request it did not make. The adapter maps `reasoning.effort`,
   `reasoning.enabled`, and `reasoning.max_tokens` to thinking controls.
   It accepts `reasoning.exclude: false` and rejects `reasoning.exclude: true`
-  as `incompatible`.
+  as `incompatible`. Coding-harness ergonomics accepted explicitly:
+  `stream_options` (`include_usage`), echoed assistant `reasoning_content`,
+  empty string `""` `tool` results (while `null` and `[]` fail closed), and
+  tool function `strict: false` (`strict: true` fails closed).
 
 ## Codex CLI contract
 
@@ -200,7 +232,7 @@ state of the last step tried.
 
 ## Configuration and secrets
 
-Configuration requires `config_version = 3`. Secret-bearing TOML fields contain
+Configuration requires `config_version = 4`. Secret-bearing TOML fields contain
 environment variable names, never values:
 
 ```dotenv
@@ -210,18 +242,26 @@ OPENROUTER_API_KEY=<OpenRouter credential>
 
 An optional ignored `.env` beside `config.toml` is read without mutating the
 process environment. Process variables take precedence, except that an
-exported-but-empty variable does not shadow a `.env` value.
+exported-but-empty variable does not shadow a `.env` value. Inbound callers
+authenticate against `[[server.clients]]` with static `*_env` keys, roles
+(`inference`, `orchestrator`, `admin`), optional `allowed_routes`, optional
+forced `privacy = "local_only"`, and optional per-client `requests_per_minute`.
 
 - Provider endpoints must use HTTPS. URLs cannot contain embedded credentials,
   queries, or fragments.
-- Local pool members must be explicit loopback, private-range, or link-local
-  IP literals, so a public member cannot satisfy `local-only`. Hostnames,
-  `.local` and `localhost` included, are refused: DNS can resolve a
-  private-looking name to a public address after validation.
+- Local pool members must resolve strictly inside loopback, private-range,
+  link-local, ULA, or explicitly configured `server.trusted_local_cidrs` (e.g.
+  `100.64.0.0/10` for Tailscale). Hostnames are validated at connect time by
+  `LocalDnsResolver` so DNS rebinding to a public IP fails closed before any
+  bytes are sent.
+- Local pools declare `probe_mode` (`llama_cpp`, `strata`, `omlx`, or
+  `openai_compatible`), `context_admission` (`exact`, `estimate`, or `skip`),
+  and optional `resource_group` references for shared homelab GPU/memory
+  concurrency and loaded-model affinity.
 - HTTP providers require exactly one of `api_key_env` or `api_key_command`.
   Resolved credentials are cached for five minutes and discarded on 401, 403,
-  or 407.
-  Commands run under an allowlisted environment including `HOME` and `TMPDIR`.
+  or 407. Commands and `quota.command` pollers run under an allowlisted
+  environment with process-group isolation.
 - Optional `first_byte_timeout_ms` (pools and providers) bounds how long a hung
   upstream holds permits before the route falls forward. Set it only from
   measured behavior; unset, Octoroute invents no deadline.
@@ -230,44 +270,51 @@ exported-but-empty variable does not shadow a `.env` value.
 - Configuration errors never interpolate raw configuration values.
 
 `ProviderConfig::runtime` is a sum type (`Http { endpoint, protocol,
-credential }` or `CodexCli { executable }`). The validator has always
-enforced that shape;
-encoding it means no runtime code recovers a discriminant with `expect`.
+credential }`, `CodexCli { executable }`, or `ExternalManaged`). The validator
+enforces that shape so no runtime code recovers a discriminant with `expect`.
 
 ## Source layout
 
 ```text
 src/
-  main.rs                     # startup, telemetry, bounded graceful shutdown
-  cli.rs                      # CLI and v3 config template
+  main.rs                     # startup, SIGHUP reload, telemetry, bounded graceful shutdown
+  cli.rs                      # CLI, v4 config template, and operator control subcommands
+  client.rs                   # thin HTTP client for CLI control-plane subcommands
   telemetry.rs
   lib.rs                      # library target the integration tests import
   gateway/
-    auth.rs                   # bearer validation
+    auth.rs                   # scoped static client authentication (inference/orchestrator/admin)
     env.rs                    # process + optional dotenv, SecretString
-    http_client.rs            # shared pooled rustls client, no redirects
-    request.rs                # schema-preserving request facts
+    http_client.rs            # shared pooled rustls cloud client, no redirects
+    request.rs                # schema-preserving request facts (chat, messages, responses)
     fabric/
       anthropic/              # response, shared error, and:
         request.rs + request/ # fields, messages, tools, params
         response.rs + response/ # translation facade, SSE streaming, and usage
         tests.rs + tests/     # one module per translation concern
       codex/                  # adapter, process.rs child execution, events, tests
-      config/                 # public types + validation/{targets,fields}
-      local_pool/             # pool admission + member probes
-      provider/               # registry + credential + body + readiness
-      service/                # service surface + routing/rejection policy + responses
+      config/                 # v4 public types + validation/{pools,targets,fields}
+      http/                   # Axum data-plane, control-plane, and admin routes
+      local_pool/             # pool admission + llama.cpp/Strata/oMLX member probes
+      metrics/                # bounded Prometheus registry + live state gauges
+      provider/               # registry + credential + body + readiness + external_managed
+      service/                # service surface + runtime + routing + local/provider steps + control/budget + responses
+      state/                  # embedded SQLite WAL state store (leases, quotas, cooldowns, overrides, usage)
       bounded_response.rs     # shared bounded upstream response reader
-      http.rs                 # Axum routes
-      http_support.rs         # limits, rate limiting, response guards
-      metrics.rs              # bounded Prometheus registry
-      policy.rs               # privacy directive and route planning
+      http_support.rs         # limits, per-client rate limiting, response guards
+      net_guard.rs            # CIDR parsing, connect-time DNS IP guard, local pooled client
+      policy.rs               # privacy, session/job/exclusion headers, tiered route planning
       process_group.rs        # process-group isolation and termination for children
+      queue.rs                # bounded priority semaphore for timed concurrency waiting
+      quota.rs                # quota evaluation, squeeze curves, sandboxed quota_command
+      resource_group.rs       # shared hardware concurrency/lane groups & loaded-model affinity
       test_support.rs         # Unix executable fixtures shared by tests
-      transport.rs            # credential-isolated HTTP/SSE proxy
+      time_util.rs            # std RFC 3339 timestamps & rate-limit reset header parsing
+      transport.rs            # credential-isolated local/cloud HTTP & SSE proxy
       unknown_types.rs        # process-global skipped-unknown-upstream-type counter
+      usage_tap.rs            # zero-prompt-logging JSON/SSE passive token accounting
 tests/
-  gateway_v3.rs
+  gateway.rs                  # consolidated v3 + v4 control-plane & routing integration suites (tests/gateway_suite/)
   main_process.rs             # executable exit, startup, and SIGTERM contracts
   source_hygiene.rs           # cfg-gate and source-layout conventions
 ```
@@ -421,7 +468,8 @@ Gateway response headers: `X-Octoroute-Destination`, `X-Octoroute-Reason`,
 `X-Octoroute-Route`, `X-Octoroute-Target`, `X-Octoroute-Upstream`,
 `X-Octoroute-Pool`, `X-Octoroute-Member`, and `X-Octoroute-Model-Revision`
 (local responses), `X-Octoroute-Provider` (cloud responses),
-`X-Octoroute-Request-Id`, and `X-Request-Id`.
+`X-Octoroute-Session` (pinned sessions), `X-Octoroute-Reset-At`
+(budget/cooldown rejections), `X-Octoroute-Request-Id`, and `X-Request-Id`.
 
 Metric families:
 
@@ -439,12 +487,46 @@ Metric families:
   step that attempts admission, rejected steps included, excluding the upstream
   call. Observing only admitted steps silences the histogram during an outage
 - `octoroute_fabric_unknown_upstream_types_total{adapter}`
+- `octoroute_fabric_tokens_total{target,kind}`
+- `octoroute_fabric_provider_quota_used_pct{provider,window}`
+- `octoroute_fabric_provider_quota_cap_pct{provider,window}`
+- `octoroute_fabric_provider_quota_stale{provider}`
+- `octoroute_fabric_provider_cooldown_active{provider}`
+- `octoroute_fabric_target_active_sessions{target}`
 
 Safe logs may contain request IDs, bounded route reason/destination, status
 class, and timing. They must never contain request bodies, Authorization
 headers, keys, or raw invalid configuration lines. `GatewayRequest` and
 `PoolLease` carry redacting `Debug` impls so a stray `?request` cannot leak a
 prompt or a member credential.
+
+## V4 architecture decision
+
+- **Choice:** upgrade Octoroute from a stateless per-request proxy into a
+  session-, capacity-, and quota-aware inference fabric (`config_version = 4`,
+  clean break with no v3 compatibility shim).
+- **State:** single primary instance backed by embedded SQLite in WAL mode
+  (`rusqlite`, `bundled`) persisting lane leases, multi-window quota snapshots,
+  reactive 429 cooldowns, TTL/until-reset admin overrides, and zero-prompt
+  passive/reported token usage events.
+- **Protocols & hybrid fleet:** keep `/v1/chat/completions` (and `codex_cli`
+  for headless one-shot jobs), add native passthrough on `/v1/messages` and
+  `/v1/responses`, and track non-proxied `external_managed` native CLIs in the
+  same lane/quota/usage engine.
+- **Sessions & routing:** default `pin_policy = "strict"` (never silently
+  switch model/provider mid-session), explicit `POST /v1/leases` + implicit
+  Turn-1 `X-Octoroute-Session`, ordered `[[routing.routes.tiers]]` with
+  deterministic per-tier strategies (`ordered`, `most_headroom`,
+  `soonest_reset_headroom`, `least_lanes`), bounded priority queueing, and
+  `admit_cap_pct` / `hard_cap_pct` hysteresis with declarative squeeze curves.
+- **Homelab & security:** pluggable `probe_mode` (`llama_cpp`, `strata`, `omlx`,
+  `openai_compatible`), shared hardware `resource_groups`, connect-time DNS/IP
+  CIDR guard (`trusted_local_cidrs`, `local_ca_cert_path`), scoped static
+  `[[server.clients]]` (`inference` / `orchestrator` / `admin`), atomic
+  `SIGHUP` + `POST /v1/admin/reload`, and thin CLI control-plane subcommands.
+- **Decision date:** 2026-11-29.
+
+The detailed design is `docs/plans/octoroute-v4-session-budget-fabric.md`.
 
 ## V3 architecture decision
 

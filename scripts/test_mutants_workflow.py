@@ -352,7 +352,7 @@ class RunScriptTests(unittest.TestCase):
             for flag, value in itertools.pairwise(arguments)
             if flag == "--minimum-test-timeout"
         ]
-        self.assertEqual(timeouts, ["120"])
+        self.assertEqual(timeouts, ["30"])
 
     def test_a_symlinked_run_directory_is_not_followed(self):
         outside = self.root / "outside"

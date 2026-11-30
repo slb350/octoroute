@@ -1,43 +1,77 @@
 # Octoroute
 
-Octoroute v3 is an OpenAI-compatible inference fabric. Clients use stable
-virtual model names while Octoroute selects an eligible local llama.cpp pool or
-an ordered provider target.
+Octoroute v4 is a session-, capacity-, and quota-aware inference fabric for
+local homelab pools, cloud/subscription HTTP providers, one-shot Codex CLI
+workers, and non-proxied native CLI lanes behind one authenticated gateway and
+embedded SQLite WAL state store.
 
 ```text
-OpenAI-compatible client
-          |
-          v
-     Octoroute v3
-       /      \
-local pools   provider chain
+Client / Orchestrator (pi, Claude Code, OpenCode, Drep)
+                         |
+                         v
+                    Octoroute v4
+        (scoped auth, SQLite WAL, live reload)
+          /              |              \
+   Data plane      Control plane     Observability
+ /v1/chat/completions  /v1/leases*     /health/live
+ /v1/messages          /v1/budget      /health/ready
+ /v1/responses         /v1/usage       /metrics
+ /v1/models            /v1/providers/*/quota|override
+                       /v1/admin/reload (+ SIGHUP)
+          \              |              /
+   +---------------------+---------------------+
+   |                     |                     |
+Local pools         HTTP & Codex          external_managed
+(llama.cpp,         (OpenAI, Responses,   (native CLI lane
+ Strata, oMLX,       Anthropic native &    & quota tracking)
+ resource_groups)    translated, Codex)
 ```
 
-The routing policy comes from configuration alone; Octoroute never classifies a
-prompt to choose a route.
-`X-Octoroute-Privacy: local-only` narrows a route before admission, so a
-local-only request cannot resolve provider credentials or disclose its prompt
-to a provider.
+Routing comes from configuration plus live capacity and quota state. Octoroute
+never classifies a prompt to choose a route.
+`X-Octoroute-Privacy: local-only` (or a `privacy = "local_only"` route or
+client policy) narrows a route before admission, so local-only traffic never
+resolves provider credentials or discloses prompts to cloud targets.
 
 ## Current runtime
 
-- `POST /v1/chat/completions` with schema-preserving request forwarding.
-- `GET /v1/models`, liveness, readiness, and Prometheus endpoints.
-- Named virtual routes with ordered local-pool and provider steps.
-- Exact local context/capability checks and least-loaded member selection.
-- Per-member, per-provider, and inbound concurrency limits, plus an inbound per-minute request rate limit.
-- Lazy, isolated provider credentials from environment variables or bounded
-  argv commands.
-- OpenAI-compatible HTTP dispatch for z.ai, OpenRouter, direct OpenAI, and
-  similarly shaped endpoints.
-- Explicit Anthropic Messages translation for text, tools, reasoning,
-  non-streaming responses, and incremental SSE.
-- Locked-down Codex CLI dispatch with ChatGPT-managed authentication, an
-  allowlisted child environment, ephemeral read-only execution, and bounded
-  structured output.
-- An explicit OpenRouter Auto profile owned by Octoroute.
-- Cached, bounded provider authentication/reachability probes and fixed-label Prometheus metrics for pool and provider admissions, responses, fallbacks, probes, and routing duration.
-- Closed fallback triggers and a held first byte, preventing target changes after response commitment; an optional `first_byte_timeout_ms` bounds how long a hung upstream holds its permits before the route falls forward.
+- **Multi-protocol data plane:** `POST /v1/chat/completions` (schema-preserving
+  forwarding plus explicit Anthropic/Codex translation), native passthrough on
+  `POST /v1/messages` (`Authorization: Bearer` or `x-api-key`) and
+  `POST /v1/responses`, plus role/route-filtered `GET /v1/models`.
+- **Persistent SQLite WAL control plane:** explicit lane leases
+  (`POST/GET/DELETE /v1/leases`, `POST /v1/leases/{id}/heartbeat`), unified
+  budget table (`GET /v1/budget`), zero-prompt token usage summaries
+  (`GET /v1/usage`), external quota pushes (`PUT /v1/providers/{name}/quota`),
+  TTL/until-reset overrides (`PUT/DELETE /v1/providers/{name}/override`), and
+  live config reload (`POST /v1/admin/reload` and `SIGHUP`).
+- **Strict session pinning by default:** `pin_policy = "strict"` guarantees
+  Turns 2..N of a bound session (`X-Octoroute-Session` or explicit lease) never
+  silently switch provider or model. Opt-in `same_model_replica` and
+  `allow_context_escalation` policies are available per route.
+- **Quota hysteresis, squeeze curves, and reactive 429 cooldowns:** per-provider
+  multi-window `admit_cap_pct` / `hard_cap_pct` caps, declarative pre-reset
+  squeeze schedules, sandboxed `quota_command` polling, and persistent 429
+  cooldown windows with `X-Octoroute-Reset-At` / `Retry-After` responses.
+- **Tiered routing and priority queueing:** ordered `[[routing.routes.tiers]]`
+  with deterministic strategies (`ordered`, `most_headroom`,
+  `soonest_reset_headroom`, `least_lanes`), bounded priority wait queues
+  (`queue_timeout_ms`, `max_queue_depth`), and per-request exclusions
+  (`X-Octoroute-Exclude`).
+- **Heterogeneous local pools and hardware groups:** pluggable `probe_mode`
+  (`llama_cpp`, `strata`, `omlx`, `openai_compatible`), `context_admission`
+  (`exact`, `estimate`, `skip`), shared `resource_groups` for multi-model GPU
+  concurrency and loaded-model affinity, and a connect-time DNS/IP CIDR guard
+  (`trusted_local_cidrs`, optional `local_ca_cert_path`).
+- **Scoped static clients:** `[[server.clients]]` with `inference`,
+  `orchestrator`, and `admin` roles, optional `allowed_routes`, optional forced
+  `privacy = "local_only"`, and per-client `requests_per_minute`.
+- **Hybrid fleet support:** OpenAI-compatible HTTP, OpenAI Responses HTTP,
+  Anthropic native/translated HTTP, locked-down one-shot `codex_cli`, and
+  `external_managed` native CLI lanes (`pi` Codex, Claude Code).
+- **Zero-prompt passive accounting and bounded Prometheus metrics:** in-memory
+  JSON/SSE token tapping, cached bounded provider readiness probes, and
+  fixed-label Prometheus exposition.
 
 ## Quick start
 
@@ -45,10 +79,10 @@ Requirements:
 
 - Rust 1.90 or newer (MSRV). Development is pinned to 1.97.1 by
   `rust-toolchain.toml`; CI is authoritative for MSRV compatibility.
-- At least one configured local llama.cpp member or enabled provider.
+- At least one configured local pool member or enabled provider.
 - The official Codex CLI logged in with ChatGPT when a `codex_cli` provider
   should be ready.
-- An inbound gateway secret.
+- At least one inbound client secret configured in `[[server.clients]]`.
 
 Copy `.env.example` to `.env` beside `config.toml` and set the inbound key plus
 credentials for providers you intend to use:
@@ -61,11 +95,11 @@ ZAI_API_KEY=your-zai-key
 OPENAI_API_KEY=your-openai-key
 ```
 
-Provider credentials are resolved when their route step is selected or when an
-operator calls readiness and the provider's cached probe has expired. A
-local-only request path itself never resolves them.
+Provider credentials are resolved lazily when their route step is selected or
+when an operator refreshes readiness after the cache expires. A local-only
+request path never resolves them.
 
-Generate or inspect the v3 template:
+Generate or inspect the v4 template:
 
 ```bash
 cargo run -- config
@@ -81,6 +115,22 @@ cargo run --release -- --config config.toml
 For a same-workstation deployment using `http://127.0.0.1:8080`, use
 `config.laptop.toml`.
 
+## Control-plane CLI
+
+The binary ships thin HTTP client subcommands for orchestrators and operators
+(pointing at `OCTOROUTE_URL` / `--url` with `OCTOROUTE_API_KEY` / `--api-key`):
+
+```bash
+octoroute budget
+octoroute lease acquire --route auto-route --job-id slice-42 --pin-policy strict
+octoroute lease list
+octoroute lease release <lease-id> --outcome ok
+octoroute quota push kimi --window weekly --used-pct 42.5 --reset-at 2026-12-06T00:00:00Z
+octoroute override set kimi --mode allow --ttl-s 3600
+octoroute reload
+octoroute usage --since 2026-11-29T00:00:00Z
+```
+
 ## Virtual models
 
 The repository template exposes:
@@ -88,20 +138,21 @@ The repository template exposes:
 | Model | Route contract |
 | --- | --- |
 | `auto` | Alias for the configured `routing.default_model` |
-| `auto-route` | Local pools first, then providers |
-| `worker` | Local worker pool only |
+| `auto-route` | Local pools first, then tiered providers |
+| `worker` | Local worker pool only (`local_only`) |
 | `supervisor` | Optional local supervisor, then configured providers |
-| `local` | Local pools only |
-| `cloud-sota` | Provider-only escalation |
+| `local` | Local pools only (`local_only`) |
+| `cloud-sota` | Provider-only escalation (`cloud_only`) |
 
 Virtual names and physical targets are configuration. A client never needs a
 pool member URL or provider credential.
 
-Example request:
+Example chat completion with strict session pinning:
 
 ```bash
 curl http://127.0.0.1:8081/v1/chat/completions \
   -H "Authorization: Bearer $OCTOROUTE_API_KEY" \
+  -H "X-Octoroute-Session: worker-session-1" \
   -H "Content-Type: application/json" \
   -d '{
     "model": "worker",
@@ -128,7 +179,8 @@ contacting a provider.
 
 ## Fallback contract
 
-Each route opts into a subset of these bounded triggers:
+Each route opts into a subset of these bounded triggers (before first-byte
+response commitment only; pinned turns respect `pin_policy`):
 
 - `busy`
 - `unhealthy`
@@ -136,9 +188,15 @@ Each route opts into a subset of these bounded triggers:
 - `incompatible`
 - `rate_limited`
 - `precommit_failure`
+- `budget_exhausted`
 - `unauthenticated`
 
-Local targets must precede provider targets. A rate limit falls forward only when `rate_limited` is configured; a transport or upstream server failure falls forward only when `precommit_failure` is configured. A missing or rejected upstream credential is returned to the client unless the route opts into `unauthenticated`; that trigger is never in the default set, because falling forward on an expired key silently redirects traffic and spend to the next step. Other committed provider responses are returned to the client.
+Local tiers must precede provider tiers. A rate limit or quota rejection falls
+forward only when `rate_limited` or `budget_exhausted` is configured; a
+transport or upstream server failure falls forward only when
+`precommit_failure` is configured. `unauthenticated` is outside the default set
+so an expired key surfaces instead of silently redirecting traffic and spend.
+Other committed provider responses are returned to the client.
 
 ## Response headers
 
@@ -152,22 +210,35 @@ Successful routed responses include this bounded identity:
 - `X-Octoroute-Pool` and `X-Octoroute-Member` for local work
 - `X-Octoroute-Provider` for provider work
 - `X-Octoroute-Model-Revision` for local work
+- `X-Octoroute-Session` when bound to a session/lease
+- `X-Octoroute-Reset-At` on budget or cooldown rejections (alongside `Retry-After`)
 - `X-Octoroute-Request-Id` and `X-Request-Id`
 
-Unknown request fields remain intact inside the gateway. Local and generic
-OpenAI-compatible HTTP dispatch preserve them except for destination-owned
-model/default policy fields; Anthropic and Codex use their explicit adapters.
+Unknown request fields remain intact inside the gateway. Local, OpenAI-compatible
+HTTP, and native `/v1/messages` and `/v1/responses` passthrough preserve them
+except for destination-owned model/default policy fields; OpenAI-to-Anthropic
+translation and Codex use explicit adapters.
 
 ## Operations
 
-| Endpoint | Authentication | Purpose |
+| Endpoint | Role / Auth | Purpose |
 | --- | --- | --- |
-| `POST /v1/chat/completions` | Bearer | Routed completion or SSE |
-| `GET /v1/models` | Bearer | Virtual model IDs |
-| `GET /health/live` | No | Process liveness |
-| `GET /health/ready` | No | Aggregate readiness; per-target detail needs the bearer |
-| `GET /health` | No | Readiness alias |
-| `GET /metrics` | Bearer | Bounded Prometheus exposition |
+| `POST /v1/chat/completions` | `inference`+ | Routed chat completion or SSE |
+| `POST /v1/messages` | `inference`+ | Native Anthropic Messages passthrough (`Bearer` or `x-api-key`) |
+| `POST /v1/responses` | `inference`+ | Native OpenAI Responses passthrough |
+| `GET /v1/models` | `inference`+ | Virtual model IDs filtered by client `allowed_routes` |
+| `POST/GET /v1/leases` | `orchestrator`+ | Acquire or list active session/lane leases |
+| `GET/DELETE /v1/leases/{id}` | `orchestrator`+ | Inspect or release a lease (with optional outcome/usage) |
+| `POST /v1/leases/{id}/heartbeat` | `orchestrator`+ | Extend lease TTL |
+| `GET /v1/budget` | `orchestrator`+ | Unified provider/pool quota, lane, cooldown, and override snapshot |
+| `GET /v1/usage` | `orchestrator`+ | Filtered token usage aggregates |
+| `PUT /v1/providers/{name}/quota` | `orchestrator`+ | Push observed quota window percentages and reset times |
+| `PUT/DELETE /v1/providers/{name}/override` | `admin` | Set or clear TTL/until-reset quota overrides |
+| `POST /v1/admin/reload` | `admin` | Atomically validate and reload configuration (also `SIGHUP`) |
+| `GET /metrics` | `admin` | Bounded Prometheus exposition |
+| `GET /health/live` | None | Process liveness (`config_version: 4`) |
+| `GET /health/ready` | None (`orchestrator`+ for detail) | Cached aggregate readiness; per-target breakdown requires `orchestrator`+ |
+| `GET /health` | None | Readiness alias |
 
 See [configuration](docs/configuration.md), [API reference](docs/api-reference.md),
 [architecture](docs/architecture.md), [observability](docs/observability.md),
@@ -177,7 +248,7 @@ See [configuration](docs/configuration.md), [API reference](docs/api-reference.m
 ## Development
 
 ```bash
-cargo fmt --all --check
+cargo fmt --all -- --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --all-targets --all-features
 cargo test --locked --doc --all-features
@@ -195,7 +266,7 @@ On the following day, the shared `Monthly Mutation Repair` automation repairs
 survivors on a branch and enables auto-merge only after every required check is
 green. The command above remains the explicit local equivalent.
 
-The implementation and merge contract are tracked in
-[the v3 design](docs/plans/octoroute-v3-tiered-inference-fabric.md).
+The v4 implementation and design contract are tracked in
+[the v4 design](docs/plans/octoroute-v4-session-budget-fabric.md).
 
 License: MIT.

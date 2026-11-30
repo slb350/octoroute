@@ -1,11 +1,16 @@
-//! Axum HTTP surface for the executable v3 inference fabric.
+//! Axum HTTP surface for the v4 inference and capacity-control fabric.
+
+mod control;
 
 use super::http_support::{
     MetadataAuthorizationError, metadata_authorization_error as build_metadata_authorization_error,
     security_headers,
 };
 use super::metrics::{PROVIDER_RUNTIME, provider_state};
-use super::{FabricGatewayService, FabricUpstreamTransport, PoolAdmissionState};
+use super::{
+    FABRIC_CONFIG_VERSION, FabricGatewayService, FabricUpstreamTransport, PoolAdmissionState,
+};
+use crate::gateway::{auth::ClientRole, request::InboundProtocol};
 use axum::{
     Json, Router,
     body::Body,
@@ -13,25 +18,59 @@ use axum::{
     http::{HeaderMap, HeaderValue, Request, Response, StatusCode, header::CONTENT_TYPE},
     middleware,
     response::IntoResponse,
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 use uuid::Uuid;
 
-/// Build the authenticated OpenAI-compatible v3 application.
+/// Build the authenticated OpenAI-, Anthropic-, and control-plane v4 application.
 pub fn fabric_gateway_app<T>(service: FabricGatewayService<T>) -> Router
 where
     T: FabricUpstreamTransport + 'static,
 {
     let state = Arc::new(service);
+    fabric_gateway_app_from_arc(state)
+}
+
+/// Build the router from a shared service handle (used by `main.rs` so `SIGHUP` can reload it).
+pub fn fabric_gateway_app_from_arc<T>(state: Arc<FabricGatewayService<T>>) -> Router
+where
+    T: FabricUpstreamTransport + 'static,
+{
     Router::new()
+        // Inference data plane
         .route("/v1/chat/completions", post(chat::<T>))
+        .route("/v1/messages", post(anthropic_messages::<T>))
+        .route("/v1/responses", post(open_ai_responses::<T>))
         .route("/v1/models", get(models::<T>))
+        // Control plane (orchestrator+)
+        .route(
+            "/v1/leases",
+            post(control::acquire_lease::<T>).get(control::list_leases::<T>),
+        )
+        .route(
+            "/v1/leases/{id}",
+            get(control::get_lease::<T>).delete(control::release_lease::<T>),
+        )
+        .route(
+            "/v1/leases/{id}/heartbeat",
+            post(control::heartbeat_lease::<T>),
+        )
+        .route("/v1/budget", get(control::budget::<T>))
+        .route("/v1/usage", get(control::usage::<T>))
+        .route("/v1/providers/{name}/quota", put(control::push_quota::<T>))
+        // Admin plane
+        .route(
+            "/v1/providers/{name}/override",
+            put(control::set_override::<T>).delete(control::clear_override::<T>),
+        )
+        .route("/v1/admin/reload", post(control::reload_config::<T>))
+        .route("/metrics", get(metrics::<T>))
+        // Health
         .route("/health/live", get(liveness))
         .route("/health/ready", get(readiness::<T>))
         .route("/health", get(readiness::<T>))
-        .route("/metrics", get(metrics::<T>))
         .layer(middleware::from_fn(security_headers))
         .with_state(state)
 }
@@ -43,7 +82,33 @@ async fn chat<T>(
 where
     T: FabricUpstreamTransport + 'static,
 {
-    service.handle_http_chat(request).await
+    service
+        .handle_http_inference(request, InboundProtocol::ChatCompletions)
+        .await
+}
+
+async fn anthropic_messages<T>(
+    State(service): State<Arc<FabricGatewayService<T>>>,
+    request: Request<Body>,
+) -> Response<Body>
+where
+    T: FabricUpstreamTransport + 'static,
+{
+    service
+        .handle_http_inference(request, InboundProtocol::AnthropicMessages)
+        .await
+}
+
+async fn open_ai_responses<T>(
+    State(service): State<Arc<FabricGatewayService<T>>>,
+    request: Request<Body>,
+) -> Response<Body>
+where
+    T: FabricUpstreamTransport + 'static,
+{
+    service
+        .handle_http_inference(request, InboundProtocol::OpenAiResponses)
+        .await
 }
 
 async fn models<T>(
@@ -53,11 +118,12 @@ async fn models<T>(
 where
     T: FabricUpstreamTransport + 'static,
 {
-    if let Err(error) = service.authorize_metadata(&headers) {
-        return metadata_authorization_error(error);
-    }
+    let client = match service.authorize_role(&headers, ClientRole::Inference) {
+        Ok(client) => client,
+        Err(error) => return metadata_authorization_error(error),
+    };
     let data = service
-        .model_ids()
+        .client_model_ids(&client)
         .into_iter()
         .map(|id| {
             json!({
@@ -72,17 +138,9 @@ where
 }
 
 async fn liveness() -> Response<Body> {
-    Json(json!({"status": "ok", "config_version": 3})).into_response()
+    Json(json!({"status": "ok", "config_version": FABRIC_CONFIG_VERSION})).into_response()
 }
 
-/// Aggregate readiness, unauthenticated by contract.
-///
-/// The per-target breakdown names every configured pool and provider, so it is
-/// returned only to an authenticated caller. An anonymous caller - a load
-/// balancer or an orchestrator probe - gets the status code and the aggregate,
-/// which is all a health check needs. The snapshot is cached so an anonymous
-/// caller cannot drive `codex doctor` spawns and credentialed `/models` probes
-/// at request rate.
 async fn readiness<T>(
     State(service): State<Arc<FabricGatewayService<T>>>,
     headers: HeaderMap,
@@ -109,9 +167,12 @@ where
             "status".to_string(),
             Value::String(status_label.to_string()),
         ),
-        ("config_version".to_string(), json!(3)),
+        ("config_version".to_string(), json!(FABRIC_CONFIG_VERSION)),
     ]);
-    if service.authorize_metadata(&headers).is_ok() {
+    if service
+        .check_role(&headers, ClientRole::Orchestrator)
+        .is_ok()
+    {
         body.insert(
             "pools".to_string(),
             Value::Object(
@@ -154,7 +215,7 @@ async fn metrics<T>(
 where
     T: FabricUpstreamTransport + 'static,
 {
-    if let Err(error) = service.authorize_metadata(&headers) {
+    if let Err(error) = service.check_role(&headers, ClientRole::Admin) {
         return metadata_authorization_error(error);
     }
     let mut response = Response::new(Body::from(service.metrics_text()));
@@ -165,7 +226,7 @@ where
     response
 }
 
-fn metadata_authorization_error(error: MetadataAuthorizationError) -> Response<Body> {
+pub(super) fn metadata_authorization_error(error: MetadataAuthorizationError) -> Response<Body> {
     build_metadata_authorization_error(error, &Uuid::new_v4().to_string())
 }
 
@@ -177,9 +238,6 @@ fn pool_state(state: PoolAdmissionState) -> &'static str {
         PoolAdmissionState::Unhealthy => "unavailable",
         PoolAdmissionState::TokenCountUnavailable => "token_count_unavailable",
         PoolAdmissionState::Unauthenticated => "unauthenticated",
-        // `readiness_state` never produces these; they belong to per-request
-        // admission. Rendering them as `unavailable` keeps the readiness label
-        // set closed rather than silently adding request-scoped values to it.
         PoolAdmissionState::Incompatible | PoolAdmissionState::ContextOverflow => "unavailable",
     }
 }
@@ -190,7 +248,7 @@ mod tests {
     use axum::body::to_bytes;
 
     #[tokio::test]
-    async fn liveness_returns_the_exact_v3_payload() {
+    async fn liveness_returns_the_exact_v4_payload() {
         let response = liveness().await;
 
         assert_eq!(response.status(), StatusCode::OK);
@@ -203,7 +261,7 @@ mod tests {
             .expect("liveness body");
         assert_eq!(
             serde_json::from_slice::<Value>(&body).expect("liveness JSON"),
-            json!({"status": "ok", "config_version": 3})
+            json!({"status": "ok", "config_version": 4})
         );
     }
 

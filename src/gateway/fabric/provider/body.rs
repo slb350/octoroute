@@ -1,10 +1,10 @@
-//! OpenAI-protocol request body construction and the OpenRouter Auto profile.
+//! Provider request body construction, the OpenRouter Auto profile, and safe errors.
 
-use super::ProviderRequestError;
 use crate::gateway::fabric::{ProviderConfig, ProviderProfile};
-use crate::gateway::request::{FieldOverride, GatewayRequest};
+use crate::gateway::request::{FieldOverride, GatewayRequest, GatewayRequestError};
 use bytes::Bytes;
 use serde_json::{Map, Number, Value};
+use thiserror::Error;
 
 const OPENROUTER_AUTO_PLUGIN: &str = "auto-router";
 /// The cost band Octoroute's Auto policy asks for, on the current parameter.
@@ -123,4 +123,58 @@ fn openrouter_auto_plugins(existing: Option<&Value>) -> Result<Value, ProviderRe
 
 fn present(body: &Map<String, Value>, field: &str) -> bool {
     body.get(field).is_some_and(|value| !value.is_null())
+}
+
+/// Patch only `model` (and supply configured `max_tokens` when omitted) on native `/v1/messages`.
+pub(super) fn build_anthropic_native_body(
+    config: &ProviderConfig,
+    request: &GatewayRequest,
+) -> Result<Bytes, ProviderRequestError> {
+    let has_max_tokens = request
+        .body()
+        .get("max_tokens")
+        .is_some_and(|value| !value.is_null());
+    if !has_max_tokens && let Some(default_max) = config.max_tokens {
+        return Ok(request.body_bytes_for_model_with_overrides(
+            &config.model,
+            &[("max_tokens", FieldOverride::U32(default_max))],
+        )?);
+    }
+    Ok(request.body_bytes_for_model(&config.model)?)
+}
+
+/// Provider registry construction failures that never include credentials.
+#[derive(Debug, Error)]
+pub enum ProviderRegistryBuildError {
+    #[error("configured provider `{provider}` cannot be constructed")]
+    InvalidProvider { provider: String },
+    #[error("could not build provider HTTP client")]
+    HttpClient(#[source] reqwest::Error),
+}
+
+/// Safe provider request construction failures.
+#[derive(Debug, Error)]
+pub enum ProviderRequestError {
+    #[error("invalid OpenRouter Auto plugins shape")]
+    InvalidOpenRouterPlugins,
+    #[error("could not serialize the provider request")]
+    Serialization,
+    #[error("Anthropic-compatible request translation failed")]
+    Anthropic,
+    #[error("Codex CLI request translation failed")]
+    Codex,
+    #[error(transparent)]
+    Request(#[from] GatewayRequestError),
+}
+
+impl ProviderRequestError {
+    pub(crate) fn is_client_error(&self) -> bool {
+        matches!(
+            self,
+            Self::InvalidOpenRouterPlugins
+                | Self::Request(
+                    GatewayRequestError::Json { .. } | GatewayRequestError::Invalid { .. }
+                )
+        )
+    }
 }

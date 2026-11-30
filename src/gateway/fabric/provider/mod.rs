@@ -1,7 +1,4 @@
 //! Lazy, credential-isolated runtime registry for configured inference providers.
-//!
-//! [`credential`] resolves and caches provider credentials; [`body`] builds the
-//! OpenAI-protocol request body; [`readiness`] owns the cached probes.
 
 mod body;
 mod credential;
@@ -12,10 +9,11 @@ mod mutation_tests;
 #[cfg(test)]
 mod tests;
 
-use body::build_open_ai_body;
+use body::{build_anthropic_native_body, build_open_ai_body};
 use credential::{CachedCredential, ProviderCredentialSource};
 use readiness::CachedReadiness;
 
+pub use body::{ProviderRegistryBuildError, ProviderRequestError};
 pub(super) use readiness::authorize_http;
 
 use super::{
@@ -23,12 +21,13 @@ use super::{
     ProviderRuntimeConfig, ReasoningEffort, anthropic,
     codex::{self, ChildEnvironment, CodexRequest},
     metrics::FabricMetrics,
+    queue::{PriorityPermit, PrioritySemaphore, RoutePriority},
     transport::UpstreamDeadlines,
 };
 use crate::gateway::{
     env::Environment,
     http_client::endpoint_url,
-    request::{GatewayRequest, GatewayRequestError},
+    request::{GatewayRequest, InboundProtocol},
 };
 use axum::http::StatusCode;
 use bytes::Bytes;
@@ -38,11 +37,12 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::Arc,
+    time::Duration,
 };
-use thiserror::Error;
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Mutex;
 
 const CHAT_COMPLETIONS_PATH: &str = "chat/completions";
+const RESPONSES_PATH: &str = "responses";
 const ANTHROPIC_MESSAGES_PATH: &str = "messages";
 const MODELS_PATH: &str = "models";
 
@@ -64,14 +64,12 @@ pub enum ProviderAdmissionState {
     Incompatible,
     Busy,
     Unavailable,
-    /// The provider is reachable but its credential is missing, malformed, or
-    /// rejected.
-    ///
-    /// Deliberately distinct from `Unavailable`: an expired key is an operator
-    /// error, and silently rerouting the traffic and the spend it carries to the
-    /// next provider hides it. This state is outside the default fallback
-    /// trigger set.
+    /// Excluded from default fallback so an expired key never silently bills another provider.
     Unauthenticated,
+    /// Provider hit a configured quota cap, fail-closed staleness, or drain override.
+    BudgetExhausted,
+    /// Provider is inside an active reactive 429 cooldown window.
+    RateLimited,
 }
 
 /// Result of attempting to reserve one configured provider.
@@ -84,9 +82,10 @@ pub enum ProviderAdmissionOutcome {
 pub struct ProviderLease {
     provider: String,
     model: String,
+    protocol_label: &'static str,
     dispatch: ProviderDispatch,
     deadlines: UpstreamDeadlines,
-    _permit: OwnedSemaphorePermit,
+    permit: PriorityPermit,
 }
 
 impl ProviderLease {
@@ -98,10 +97,14 @@ impl ProviderLease {
         &self.model
     }
 
+    pub(crate) fn protocol_label(&self) -> &'static str {
+        self.protocol_label
+    }
+
     pub(super) fn into_transport_parts(
         self,
-    ) -> (ProviderDispatch, UpstreamDeadlines, OwnedSemaphorePermit) {
-        (self.dispatch, self.deadlines, self._permit)
+    ) -> (ProviderDispatch, UpstreamDeadlines, PriorityPermit) {
+        (self.dispatch, self.deadlines, self.permit)
     }
 }
 
@@ -121,20 +124,17 @@ pub(super) struct HttpProviderDispatch {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum ProviderHttpAdapter {
-    OpenAi,
-    Anthropic { stream: bool },
+    /// Opaque JSON/SSE passthrough (OpenAI Chat, OpenAI Responses, or Anthropic native `/v1/messages`).
+    Passthrough(ProviderProtocol),
+    /// OpenAI Chat Completions <-> Anthropic Messages translation.
+    AnthropicTranslate { stream: bool },
 }
 
 impl ProviderHttpAdapter {
-    /// The wire protocol this adapter speaks.
-    ///
-    /// The transport authorizes its dispatch through the same
-    /// [`authorize_http`] the readiness probe uses, so the credential header
-    /// and the Anthropic version are defined once.
     pub(super) const fn protocol(self) -> ProviderProtocol {
         match self {
-            Self::OpenAi => ProviderProtocol::OpenAi,
-            Self::Anthropic { .. } => ProviderProtocol::Anthropic,
+            Self::Passthrough(protocol) => protocol,
+            Self::AnthropicTranslate { .. } => ProviderProtocol::Anthropic,
         }
     }
 }
@@ -148,6 +148,7 @@ enum ProviderRuntime {
     Disabled { metrics: Arc<FabricMetrics> },
     Http(Box<HttpProvider>),
     Codex(Box<CodexProvider>),
+    ExternalManaged(Box<ExternalManagedProvider>),
 }
 
 struct HttpProvider {
@@ -157,7 +158,7 @@ struct HttpProvider {
     models_url: Url,
     credential: CachedCredential,
     client: Client,
-    permits: Arc<Semaphore>,
+    permits: PrioritySemaphore,
     readiness: Mutex<CachedReadiness>,
     metrics: Arc<FabricMetrics>,
 }
@@ -166,26 +167,26 @@ struct CodexProvider {
     config: ProviderConfig,
     executable: PathBuf,
     environment: ChildEnvironment,
-    permits: Arc<Semaphore>,
+    permits: PrioritySemaphore,
     readiness: Mutex<CachedReadiness>,
     metrics: Arc<FabricMetrics>,
 }
 
+struct ExternalManagedProvider {
+    config: ProviderConfig,
+    metrics: Arc<FabricMetrics>,
+}
+
 impl ProviderRegistry {
-    /// Report that a real dispatch contradicted cached readiness.
-    ///
-    /// Cached readiness is otherwise only refreshed on its TTL, so a provider
-    /// that dies right after a successful probe keeps reporting `ready` for up
-    /// to an hour while every request through it fails.
     pub(super) async fn record_dispatch_failure(&self, provider: &str, status: Option<StatusCode>) {
         match self.providers.get(provider) {
             Some(ProviderRuntime::Http(provider)) => provider.invalidate_readiness(status).await,
             Some(ProviderRuntime::Codex(provider)) => provider.invalidate_readiness(status).await,
-            Some(ProviderRuntime::Disabled { .. }) | None => {}
+            Some(ProviderRuntime::Disabled { .. } | ProviderRuntime::ExternalManaged(_)) | None => {
+            }
         }
     }
 
-    /// Build adapters without resolving credentials or launching commands.
     pub(super) fn new(
         configs: &BTreeMap<String, ProviderConfig>,
         environment: Arc<dyn Environment + Send + Sync>,
@@ -222,11 +223,26 @@ impl ProviderRegistry {
                             Arc::clone(&metrics),
                         )))
                     }
+                    ProviderRuntimeConfig::ExternalManaged => {
+                        ProviderRuntime::ExternalManaged(Box::new(ExternalManagedProvider {
+                            config: config.clone(),
+                            metrics: Arc::clone(&metrics),
+                        }))
+                    }
                 }
             };
             providers.insert(name.clone(), runtime);
         }
         Ok(Self { providers })
+    }
+
+    /// Snapshot live in-flight turn count for one provider.
+    pub(crate) fn in_flight(&self, name: &str) -> usize {
+        match self.providers.get(name) {
+            Some(ProviderRuntime::Http(provider)) => provider.permits.in_flight(),
+            Some(ProviderRuntime::Codex(provider)) => provider.permits.in_flight(),
+            _ => 0,
+        }
     }
 
     /// Reserve and prepare one configured provider request.
@@ -235,6 +251,8 @@ impl ProviderRegistry {
         name: &str,
         request: &GatewayRequest,
         route_reasoning_effort: ReasoningEffort,
+        priority: RoutePriority,
+        queue_timeout_override: Option<Duration>,
     ) -> Result<ProviderAdmissionOutcome, ProviderRequestError> {
         let Some(runtime) = self.providers.get(name) else {
             return Ok(ProviderAdmissionOutcome::Rejected(
@@ -245,9 +263,23 @@ impl ProviderRegistry {
             ProviderRuntime::Disabled { .. } => Ok(ProviderAdmissionOutcome::Rejected(
                 ProviderAdmissionState::Disabled,
             )),
-            ProviderRuntime::Http(provider) => provider.try_admit(request).await,
+            ProviderRuntime::ExternalManaged(_) => Ok(ProviderAdmissionOutcome::Rejected(
+                ProviderAdmissionState::Incompatible,
+            )),
+            ProviderRuntime::Http(provider) => {
+                provider
+                    .try_admit(request, priority, queue_timeout_override)
+                    .await
+            }
             ProviderRuntime::Codex(provider) => {
-                provider.try_admit(request, route_reasoning_effort).await
+                provider
+                    .try_admit(
+                        request,
+                        route_reasoning_effort,
+                        priority,
+                        queue_timeout_override,
+                    )
+                    .await
             }
         }
     }
@@ -267,6 +299,12 @@ impl ProviderRegistry {
                     }
                     ProviderRuntime::Http(provider) => provider.readiness().await,
                     ProviderRuntime::Codex(provider) => provider.readiness().await,
+                    ProviderRuntime::ExternalManaged(provider) => {
+                        provider
+                            .metrics
+                            .record_probe(&provider.config.name, ProviderAdmissionState::Ready);
+                        ProviderAdmissionState::Ready
+                    }
                 };
                 (name, state)
             }
@@ -299,6 +337,7 @@ impl HttpProvider {
     ) -> Result<Self, ProviderRegistryBuildError> {
         let path = match protocol {
             ProviderProtocol::OpenAi => CHAT_COMPLETIONS_PATH,
+            ProviderProtocol::OpenAiResponses => RESPONSES_PATH,
             ProviderProtocol::Anthropic => ANTHROPIC_MESSAGES_PATH,
         };
         let request_url = endpoint_url(endpoint, path).ok_or_else(|| invalid_provider(config))?;
@@ -321,7 +360,7 @@ impl HttpProvider {
             models_url,
             credential: CachedCredential::new(credential),
             client,
-            permits: Arc::new(Semaphore::new(config.max_in_flight)),
+            permits: PrioritySemaphore::new(config.max_in_flight, config.max_queue_depth),
             readiness: Mutex::new(CachedReadiness::default()),
             metrics,
         })
@@ -330,8 +369,35 @@ impl HttpProvider {
     async fn try_admit(
         &self,
         request: &GatewayRequest,
+        priority: RoutePriority,
+        queue_timeout_override: Option<Duration>,
     ) -> Result<ProviderAdmissionOutcome, ProviderRequestError> {
-        let permit = match Arc::clone(&self.permits).try_acquire_owned() {
+        // Check wire-protocol compatibility before taking a queue slot or resolving credentials.
+        let adapter = match (request.protocol(), self.protocol) {
+            (InboundProtocol::ChatCompletions, ProviderProtocol::OpenAi) => {
+                ProviderHttpAdapter::Passthrough(ProviderProtocol::OpenAi)
+            }
+            (InboundProtocol::ChatCompletions, ProviderProtocol::Anthropic) => {
+                ProviderHttpAdapter::AnthropicTranslate {
+                    stream: request.is_stream(),
+                }
+            }
+            (InboundProtocol::AnthropicMessages, ProviderProtocol::Anthropic) => {
+                ProviderHttpAdapter::Passthrough(ProviderProtocol::Anthropic)
+            }
+            (InboundProtocol::OpenAiResponses, ProviderProtocol::OpenAiResponses) => {
+                ProviderHttpAdapter::Passthrough(ProviderProtocol::OpenAiResponses)
+            }
+            _ => {
+                return Ok(ProviderAdmissionOutcome::Rejected(
+                    ProviderAdmissionState::Incompatible,
+                ));
+            }
+        };
+
+        let timeout = queue_timeout_override
+            .unwrap_or_else(|| Duration::from_millis(self.config.queue_timeout_ms));
+        let permit = match self.permits.acquire(priority, timeout).await {
             Ok(permit) => permit,
             Err(_) => {
                 return Ok(ProviderAdmissionOutcome::Rejected(
@@ -339,21 +405,25 @@ impl HttpProvider {
                 ));
             }
         };
-        let adapter = match self.protocol {
-            ProviderProtocol::OpenAi => ProviderHttpAdapter::OpenAi,
-            ProviderProtocol::Anthropic => ProviderHttpAdapter::Anthropic {
-                stream: request.is_stream(),
-            },
-        };
+
         let body = match adapter {
-            ProviderHttpAdapter::OpenAi => build_open_ai_body(&self.config, request)?,
-            ProviderHttpAdapter::Anthropic { .. } => {
+            ProviderHttpAdapter::Passthrough(ProviderProtocol::OpenAi) => {
+                build_open_ai_body(&self.config, request)?
+            }
+            ProviderHttpAdapter::Passthrough(ProviderProtocol::Anthropic) => {
+                build_anthropic_native_body(&self.config, request)?
+            }
+            ProviderHttpAdapter::Passthrough(ProviderProtocol::OpenAiResponses) => {
+                request.body_bytes_for_model(&self.config.model)?
+            }
+            ProviderHttpAdapter::AnthropicTranslate { .. } => {
                 match anthropic::build_request(&self.config, request) {
                     Ok(request) => request.body,
                     Err(error) => return classify_anthropic_build_error(error),
                 }
             }
         };
+
         let api_key = match self.credential.resolve().await {
             Ok(api_key) => api_key,
             Err(error) => {
@@ -371,6 +441,7 @@ impl HttpProvider {
             ProviderLease {
                 provider: self.config.name.clone(),
                 model: self.config.model.clone(),
+                protocol_label: self.protocol.as_str(),
                 dispatch: ProviderDispatch::Http(HttpProviderDispatch {
                     url: self.request_url.clone(),
                     model: self.config.model.clone(),
@@ -383,7 +454,7 @@ impl HttpProvider {
                     self.config.timeout_ms,
                     self.config.first_byte_timeout_ms,
                 ),
-                _permit: permit,
+                permit,
             },
         )))
     }
@@ -400,7 +471,7 @@ impl CodexProvider {
             config: config.clone(),
             executable: PathBuf::from(executable),
             environment,
-            permits: Arc::new(Semaphore::new(config.max_in_flight)),
+            permits: PrioritySemaphore::new(config.max_in_flight, config.max_queue_depth),
             readiness: Mutex::new(CachedReadiness::default()),
             metrics,
         }
@@ -410,8 +481,17 @@ impl CodexProvider {
         &self,
         request: &GatewayRequest,
         route_reasoning_effort: ReasoningEffort,
+        priority: RoutePriority,
+        queue_timeout_override: Option<Duration>,
     ) -> Result<ProviderAdmissionOutcome, ProviderRequestError> {
-        let permit = match Arc::clone(&self.permits).try_acquire_owned() {
+        if request.protocol() != InboundProtocol::ChatCompletions {
+            return Ok(ProviderAdmissionOutcome::Rejected(
+                ProviderAdmissionState::Incompatible,
+            ));
+        }
+        let timeout = queue_timeout_override
+            .unwrap_or_else(|| Duration::from_millis(self.config.queue_timeout_ms));
+        let permit = match self.permits.acquire(priority, timeout).await {
             Ok(permit) => permit,
             Err(_) => {
                 return Ok(ProviderAdmissionOutcome::Rejected(
@@ -433,12 +513,13 @@ impl CodexProvider {
             ProviderLease {
                 provider: self.config.name.clone(),
                 model: self.config.model.clone(),
+                protocol_label: "codex_cli",
                 dispatch: ProviderDispatch::Codex(request),
                 deadlines: UpstreamDeadlines::new(
                     self.config.timeout_ms,
                     self.config.first_byte_timeout_ms,
                 ),
-                _permit: permit,
+                permit,
             },
         )))
     }
@@ -471,46 +552,5 @@ fn classify_codex_build_error(
 fn invalid_provider(config: &ProviderConfig) -> ProviderRegistryBuildError {
     ProviderRegistryBuildError::InvalidProvider {
         provider: config.name.clone(),
-    }
-}
-
-/// Provider registry construction failures that never include credentials.
-#[derive(Debug, Error)]
-pub enum ProviderRegistryBuildError {
-    #[error("configured provider `{provider}` cannot be constructed")]
-    InvalidProvider { provider: String },
-    #[error("could not build provider HTTP client")]
-    HttpClient(#[source] reqwest::Error),
-}
-
-/// Safe provider request construction failures.
-#[derive(Debug, Error)]
-pub enum ProviderRequestError {
-    #[error("invalid OpenRouter Auto plugins shape")]
-    InvalidOpenRouterPlugins,
-    #[error("could not serialize the provider request")]
-    Serialization,
-    #[error("Anthropic-compatible request translation failed")]
-    Anthropic,
-    #[error("Codex CLI request translation failed")]
-    Codex,
-    #[error(transparent)]
-    Request(#[from] GatewayRequestError),
-}
-
-impl ProviderRequestError {
-    /// Whether the caller's request body caused this construction failure.
-    ///
-    /// Serialization and adapter failures belong to the gateway. Classifying
-    /// them here keeps routing policy and HTTP rendering from independently
-    /// inspecting provider internals.
-    pub(super) fn is_client_error(&self) -> bool {
-        matches!(
-            self,
-            Self::InvalidOpenRouterPlugins
-                | Self::Request(
-                    GatewayRequestError::Json { .. } | GatewayRequestError::Invalid { .. }
-                )
-        )
     }
 }

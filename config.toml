@@ -1,32 +1,53 @@
-# Octoroute v3 inference-fabric example and generated configuration template.
+# Octoroute v4 session-, capacity-, and quota-aware inference fabric template.
 # Provider secrets are loaded lazily on selection or an expired readiness probe
 # from process environment variables or the ignored `.env` file beside this
 # configuration.
 
-config_version = 3
+config_version = 4
 
 [server]
 host = "0.0.0.0"
 port = 8081
-api_key_env = "OCTOROUTE_API_KEY"
 max_request_bytes = 8388608
 request_body_timeout_ms = 30000
 max_header_bytes = 32768
 max_in_flight = 64
 requests_per_minute = 120
+state_db = "octoroute-state.sqlite"
+usage_retention_days = 30
+default_lease_ttl_s = 1800
+trusted_local_cidrs = []
+
+# Static scoped client credentials (add inference-only or orchestrator clients
+# to restrict sandboxed workers to specific routes and local-only privacy).
+[[server.clients]]
+name = "default"
+api_key_env = "OCTOROUTE_API_KEY"
+role = "admin"
 
 [fabric]
+
+# Shared hardware concurrency/lane group for multi-model local hosts.
+[[fabric.resource_groups]]
+name = "supervisor-host"
+max_in_flight = 1
+max_active_sessions = 2
+prefer_loaded_model = true
 
 # Example pool of equivalent local coding-model endpoints.
 [[fabric.local_pools]]
 name = "workers"
 enabled = true
+probe_mode = "llama_cpp"
+context_admission = "exact"
 model = "coding-worker-model"
 model_revision = "example-worker-revision"
 context_window = 131072
 context_safety_tokens = 2048
 default_max_output_tokens = 16384
 timeout_ms = 1800000
+queue_timeout_ms = 0
+max_queue_depth = 64
 capabilities = ["chat", "stream", "tools", "structured_output", "reasoning"]
 strategy = "least_loaded"
 default_reasoning_effort = "medium"
@@ -35,25 +56,30 @@ default_reasoning_effort = "medium"
 name = "worker-0"
 base_url = "http://192.168.1.20:8000"
 max_in_flight = 1
+max_active_sessions = 1
 priority = 100
 
 [[fabric.local_pools.members]]
 name = "worker-1"
 base_url = "http://192.168.1.21:8000"
 max_in_flight = 1
+max_active_sessions = 1
 priority = 100
 
 [[fabric.local_pools.members]]
 name = "worker-2"
 base_url = "http://192.168.1.22:8000"
 max_in_flight = 1
+max_active_sessions = 1
 priority = 100
 
-# Optional higher-capability local supervisor pool. Enabling it should not
-# require changing OpenCode or any other client-facing route.
+# Optional higher-capability local supervisor pool (supports llama_cpp, strata,
+# omlx, or openai_compatible probe modes).
 [[fabric.local_pools]]
 name = "supervisor-local"
 enabled = false
+probe_mode = "llama_cpp"
+context_admission = "exact"
 model = "local-supervisor"
 model_revision = "example-supervisor-revision"
 context_window = 262144
@@ -68,13 +94,12 @@ default_reasoning_effort = "xhigh"
 name = "supervisor-0"
 enabled = true
 base_url = "http://192.168.1.30:8000"
+resource_group = "supervisor-host"
 max_in_flight = 1
+max_active_sessions = 1
 priority = 10
 
-# Provider entries below are examples. Operators may replace, disable, or
-# reorder them while retaining the same virtual-model contracts.
-# Moonshot's Kimi for Coding plan. The endpoint speaks the Anthropic protocol,
-# requires max_tokens, and rejects arbitrary temperature values.
+# Moonshot's Kimi for Coding plan (Anthropic protocol).
 [[fabric.providers]]
 name = "kimi"
 enabled = true
@@ -84,8 +109,19 @@ protocol = "anthropic"
 model = "k3"
 api_key_env = "KIMI_API_KEY"
 max_in_flight = 2
+max_active_sessions = 2
 timeout_ms = 1800000
 max_tokens = 200000
+on_stale = "fail_open"
+
+[[fabric.providers.windows]]
+name = "weekly"
+admit_cap_pct = 65.0
+hard_cap_pct = 75.0
+squeeze = [
+  { before_reset_hours = 24.0, admit_cap_pct = 80.0, hard_cap_pct = 90.0 },
+  { before_reset_hours = 6.0, admit_cap_pct = 92.0, hard_cap_pct = 98.0 },
+]
 
 # z.ai's GLM Coding Plan.
 [[fabric.providers]]
@@ -97,6 +133,7 @@ protocol = "open_ai"
 model = "glm-5.3"
 api_key_env = "ZAI_API_KEY"
 max_in_flight = 2
+max_active_sessions = 2
 timeout_ms = 1800000
 temperature = 0.2
 
@@ -110,6 +147,7 @@ protocol = "open_ai"
 model = "openrouter/auto"
 api_key_env = "OPENROUTER_API_KEY"
 max_in_flight = 4
+max_active_sessions = 4
 timeout_ms = 1800000
 temperature = 0.2
 profile = "open_router_auto"
@@ -124,12 +162,11 @@ protocol = "open_ai"
 model = "gpt-5.6-sol"
 api_key_env = "OPENAI_API_KEY"
 max_in_flight = 2
+max_active_sessions = 2
 timeout_ms = 1800000
 reasoning_effort = "xhigh"
 
-# Subscription-backed Codex execution follows Drep's locked-down CLI pattern:
-# ChatGPT-managed login, ephemeral runs, a filtered child environment, and no
-# direct reading or storage of the account token by Octoroute.
+# Subscription-backed one-shot Codex CLI backend for headless tasks.
 [[fabric.providers]]
 name = "codex"
 enabled = true
@@ -137,52 +174,87 @@ kind = "codex_cli"
 model = "gpt-5.6-sol"
 executable = "codex"
 max_in_flight = 1
+max_active_sessions = 1
 timeout_ms = 1800000
 reasoning_effort = "xhigh"
+
+# Optional non-proxied native CLI lane tracked for leases and quota budgeting.
+[[fabric.providers]]
+name = "codex-native"
+enabled = false
+kind = "external_managed"
+model = "gpt-5.6-sol"
+max_active_sessions = 3
 
 [routing]
 default_model = "auto-route"
 
-# Local-first general route. OpenCode should still request `worker` or
-# `supervisor` explicitly when it has already classified the task.
+# Local-first general route with tiered subscription selection.
 [[routing.routes]]
 model = "auto-route"
 privacy = "cloud_allowed"
-steps = ["pool:workers", "pool:supervisor-local", "provider:kimi", "provider:zai", "provider:openrouter"]
+pin_policy = "strict"
+priority = "normal"
 default_reasoning_effort = "medium"
-fallback_on = ["busy", "unhealthy", "context_overflow", "incompatible", "rate_limited", "precommit_failure"]
+fallback_on = ["busy", "unhealthy", "context_overflow", "incompatible", "rate_limited", "precommit_failure", "budget_exhausted"]
 
-# Bounded delegated work. This route can never disclose a prompt to cloud.
+[[routing.routes.tiers]]
+strategy = "ordered"
+targets = ["pool:workers", "pool:supervisor-local"]
+
+[[routing.routes.tiers]]
+strategy = "ordered"
+targets = ["provider:kimi", "provider:zai", "provider:openrouter"]
+
+# Bounded delegated work. Never discloses a prompt to cloud.
 [[routing.routes]]
 model = "worker"
 privacy = "local_only"
-steps = ["pool:workers"]
+pin_policy = "strict"
+priority = "normal"
 default_reasoning_effort = "medium"
 fallback_on = ["busy", "unhealthy", "context_overflow", "incompatible", "precommit_failure"]
 
-# High-level planning and review. It prefers a local supervisor when enabled,
-# then uses the configured cloud or subscription chain.
+[[routing.routes.tiers]]
+strategy = "ordered"
+targets = ["pool:workers"]
+
+# High-level planning and review. Prefers local supervisor, then cloud chain.
 [[routing.routes]]
 model = "supervisor"
 privacy = "cloud_allowed"
-steps = ["pool:supervisor-local", "provider:kimi", "provider:zai", "provider:openrouter", "provider:codex"]
+pin_policy = "strict"
+priority = "high"
 default_reasoning_effort = "xhigh"
-fallback_on = ["busy", "unhealthy", "context_overflow", "incompatible", "rate_limited", "precommit_failure"]
+fallback_on = ["busy", "unhealthy", "context_overflow", "incompatible", "rate_limited", "precommit_failure", "budget_exhausted"]
 
-# Force all-local operation while still allowing worker-to-supervisor escalation.
+[[routing.routes.tiers]]
+strategy = "ordered"
+targets = ["pool:supervisor-local"]
+
+[[routing.routes.tiers]]
+strategy = "ordered"
+targets = ["provider:kimi", "provider:zai", "provider:openrouter", "provider:codex"]
+
+# Force all-local operation while allowing worker-to-supervisor escalation.
 [[routing.routes]]
 model = "local"
 privacy = "local_only"
-steps = ["pool:workers", "pool:supervisor-local"]
+pin_policy = "strict"
+priority = "normal"
 default_reasoning_effort = "medium"
 fallback_on = ["busy", "unhealthy", "context_overflow", "incompatible", "precommit_failure"]
 
-# Deliberate SOTA escalation. Subscription Codex is preferred before metered
-# OpenRouter/OpenAI, but every target is non-local by definition.
+[[routing.routes.tiers]]
+strategy = "ordered"
+targets = ["pool:workers", "pool:supervisor-local"]
+
+# Deliberate SOTA escalation. Every target is non-local by definition.
 [[routing.routes]]
 model = "cloud-sota"
 privacy = "cloud_only"
-steps = ["provider:codex", "provider:openrouter", "provider:openai"]
+pin_policy = "strict"
+priority = "high"
 default_reasoning_effort = "xhigh"
 fallback_on = [
   "busy",
@@ -190,7 +262,12 @@ fallback_on = [
   "incompatible",
   "rate_limited",
   "precommit_failure",
+  "budget_exhausted",
 ]
+
+[[routing.routes.tiers]]
+strategy = "ordered"
+targets = ["provider:codex", "provider:openrouter", "provider:openai"]
 
 [observability]
 log_level = "info"

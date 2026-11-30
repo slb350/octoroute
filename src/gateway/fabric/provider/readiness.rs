@@ -59,7 +59,7 @@ impl HttpProvider {
     }
 
     pub(super) async fn readiness(&self) -> ProviderAdmissionState {
-        if self.permits.available_permits() == 0 {
+        if self.permits.available() == 0 {
             return ProviderAdmissionState::Busy;
         }
         let mut cached = self.readiness.lock().await;
@@ -162,7 +162,7 @@ impl CodexProvider {
     }
 
     pub(super) async fn readiness(&self) -> ProviderAdmissionState {
-        if self.permits.available_permits() == 0 {
+        if self.permits.available() == 0 {
             return ProviderAdmissionState::Busy;
         }
         let mut cached = self.readiness.lock().await;
@@ -225,7 +225,9 @@ pub(in crate::gateway::fabric) fn authorize_http(
     protocol: ProviderProtocol,
 ) -> RequestBuilder {
     match protocol {
-        ProviderProtocol::OpenAi => request.bearer_auth(api_key.expose_secret()),
+        ProviderProtocol::OpenAi | ProviderProtocol::OpenAiResponses => {
+            request.bearer_auth(api_key.expose_secret())
+        }
         ProviderProtocol::Anthropic => request
             .header("x-api-key", api_key.expose_secret())
             .header("anthropic-version", ANTHROPIC_VERSION),

@@ -1,14 +1,16 @@
-//! Bounded error responses and gateway response decoration.
+//! Bounded error responses and v4 gateway response decoration.
 
 use super::{
     DESTINATION_HEADER, FabricGatewayServiceBuildError, MEMBER_HEADER, MODEL_REVISION_HEADER,
-    POOL_HEADER, PROVIDER_HEADER, REASON_HEADER, ROUTE_HEADER, TARGET_HEADER, UPSTREAM_HEADER,
+    POOL_HEADER, PROVIDER_HEADER, REASON_HEADER, RESET_AT_HEADER, ROUTE_HEADER, SESSION_HEADER,
+    TARGET_HEADER, UPSTREAM_HEADER,
 };
 use crate::gateway::env::Environment;
 use crate::gateway::fabric::http_support::{
     OCTOROUTE_REQUEST_ID_HEADER, REQUEST_ID_HEADER, error_response, insert_header,
 };
 use crate::gateway::fabric::metrics::ProviderResponseOutcome;
+use crate::gateway::fabric::time_util::format_rfc3339_utc;
 use crate::gateway::fabric::{
     FabricRouteError, FallbackTrigger, PoolAdmissionState, PreparedUpstreamResponse,
     ProviderAdmissionState, ProviderRequestError, RoutePlan,
@@ -51,9 +53,6 @@ pub(super) fn fallback_trigger(state: PoolAdmissionState) -> Option<FallbackTrig
         PoolAdmissionState::Disabled
         | PoolAdmissionState::Unhealthy
         | PoolAdmissionState::TokenCountUnavailable => Some(FallbackTrigger::Unhealthy),
-        // Outside the default trigger set, exactly as on the provider side: a
-        // member key the operator forgot to rotate must not read as ill health
-        // and spill every request to a metered provider.
         PoolAdmissionState::Unauthenticated => Some(FallbackTrigger::Unauthenticated),
         PoolAdmissionState::Incompatible => Some(FallbackTrigger::Incompatible),
         PoolAdmissionState::Busy => Some(FallbackTrigger::Busy),
@@ -69,9 +68,9 @@ pub(super) fn provider_fallback_trigger(state: ProviderAdmissionState) -> Option
         }
         ProviderAdmissionState::Incompatible => Some(FallbackTrigger::Incompatible),
         ProviderAdmissionState::Busy => Some(FallbackTrigger::Busy),
-        // Outside the default trigger set: an expired or missing key must not
-        // silently reroute traffic and spend to the next provider.
         ProviderAdmissionState::Unauthenticated => Some(FallbackTrigger::Unauthenticated),
+        ProviderAdmissionState::BudgetExhausted => Some(FallbackTrigger::BudgetExhausted),
+        ProviderAdmissionState::RateLimited => Some(FallbackTrigger::RateLimited),
     }
 }
 
@@ -88,9 +87,6 @@ pub(super) fn provider_response_outcome(status: StatusCode) -> ProviderResponseO
 }
 
 pub(super) fn route_error(error: FabricRouteError, request_id: &str) -> Response<Body> {
-    // The error type has to agree with the status. A 503 typed
-    // `invalid_request_error` tells a client to retry and to fix its request at
-    // the same time, and a client keying on the type acts on the wrong one.
     let (status, error_type) = match &error {
         FabricRouteError::UnknownModel(_) | FabricRouteError::ContradictoryPrivacy => {
             (StatusCode::BAD_REQUEST, "invalid_request_error")
@@ -126,10 +122,6 @@ pub(super) fn provider_request_error(
     error_response(status, &error.to_string(), error_type, code, request_id)
 }
 
-/// A provider rejected Octoroute's own credential after admission.
-///
-/// Forwarding the upstream's 401 would tell the caller that the bearer it sent
-/// this gateway was refused, which is a different operator problem entirely.
 pub(super) fn provider_credential_rejected(request_id: &str) -> Response<Body> {
     error_response(
         StatusCode::BAD_GATEWAY,
@@ -140,10 +132,6 @@ pub(super) fn provider_credential_rejected(request_id: &str) -> Response<Body> {
     )
 }
 
-/// A local worker rejected Octoroute's own credential after admission.
-///
-/// The upstream authentication status belongs to the gateway-to-worker hop,
-/// not to the caller-to-gateway hop, so it must never cross the boundary.
 pub(super) fn local_credential_rejected(request_id: &str) -> Response<Body> {
     error_response(
         StatusCode::BAD_GATEWAY,
@@ -152,6 +140,27 @@ pub(super) fn local_credential_rejected(request_id: &str) -> Response<Body> {
         "local_credential_rejected",
         request_id,
     )
+}
+
+pub(super) fn attach_reset_headers(
+    mut response: Response<Body>,
+    reset_at: Option<i64>,
+    now_secs: i64,
+) -> Response<Body> {
+    if let Some(ts) = reset_at {
+        insert_header(
+            response.headers_mut(),
+            RESET_AT_HEADER,
+            &format_rfc3339_utc(ts),
+        );
+        let retry_after = (ts - now_secs).max(1);
+        insert_header(
+            response.headers_mut(),
+            "retry-after",
+            &retry_after.to_string(),
+        );
+    }
+    response
 }
 
 pub(super) fn pool_state_error(state: PoolAdmissionState, request_id: &str) -> Response<Body> {
@@ -197,10 +206,6 @@ pub(super) fn pool_state_error(state: PoolAdmissionState, request_id: &str) -> R
             "local_unauthenticated",
         ),
     };
-    // Same rule as `route_error`: the type follows the status. Only the two
-    // 4xx states are the caller's request to fix; a busy or disabled pool typed
-    // `invalid_request_error` tells a client keying on the type to stop
-    // retrying and rewrite a request that was fine.
     let error_type = if status.is_client_error() {
         "invalid_request_error"
     } else {
@@ -212,40 +217,61 @@ pub(super) fn pool_state_error(state: PoolAdmissionState, request_id: &str) -> R
 pub(super) fn provider_state_error(
     state: ProviderAdmissionState,
     request_id: &str,
+    reset_at: Option<i64>,
+    now_secs: i64,
 ) -> Response<Body> {
-    let (status, message, code) = match state {
+    let (status, message, error_type, code) = match state {
         ProviderAdmissionState::Ready => (
             StatusCode::INTERNAL_SERVER_ERROR,
             "provider admission returned an inconsistent ready state",
+            "upstream_error",
             "internal_routing_error",
         ),
         ProviderAdmissionState::Disabled => (
             StatusCode::SERVICE_UNAVAILABLE,
             "the selected provider is disabled",
+            "upstream_error",
             "provider_disabled",
         ),
         ProviderAdmissionState::Incompatible => (
             StatusCode::SERVICE_UNAVAILABLE,
             "the selected provider does not have a compatible runtime adapter",
+            "upstream_error",
             "provider_incompatible",
         ),
         ProviderAdmissionState::Busy => (
             StatusCode::SERVICE_UNAVAILABLE,
-            "the selected provider is at its concurrency limit",
+            "the selected provider is at its concurrency or lane limit",
+            "upstream_error",
             "provider_busy",
         ),
         ProviderAdmissionState::Unavailable => (
             StatusCode::SERVICE_UNAVAILABLE,
             "the selected provider is unavailable",
+            "upstream_error",
             "provider_unavailable",
         ),
         ProviderAdmissionState::Unauthenticated => (
             StatusCode::SERVICE_UNAVAILABLE,
             "the selected provider rejected or could not supply its credential",
+            "upstream_error",
             "provider_unauthenticated",
         ),
+        ProviderAdmissionState::BudgetExhausted => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "the selected provider has reached its configured quota budget or is drained",
+            "rate_limit_error",
+            "provider_budget_exhausted",
+        ),
+        ProviderAdmissionState::RateLimited => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "the selected provider is in an active rate-limit cooldown window",
+            "rate_limit_error",
+            "provider_rate_limited",
+        ),
     };
-    error_response(status, message, "upstream_error", code, request_id)
+    let response = error_response(status, message, error_type, code, request_id);
+    attach_reset_headers(response, reset_at, now_secs)
 }
 
 pub(super) fn decorate_local(
@@ -254,6 +280,7 @@ pub(super) fn decorate_local(
     pool: &str,
     member: &str,
     revision: &str,
+    session_id: Option<&str>,
     request_id: &str,
 ) -> Response<Body> {
     let upstream = format!("{pool}/{member}");
@@ -270,6 +297,9 @@ pub(super) fn decorate_local(
     insert_header(response.headers_mut(), POOL_HEADER, pool);
     insert_header(response.headers_mut(), MEMBER_HEADER, member);
     insert_header(response.headers_mut(), MODEL_REVISION_HEADER, revision);
+    if let Some(session_id) = session_id {
+        insert_header(response.headers_mut(), SESSION_HEADER, session_id);
+    }
     insert_header(
         response.headers_mut(),
         OCTOROUTE_REQUEST_ID_HEADER,
@@ -284,8 +314,9 @@ pub(super) fn decorate_local(
         destination = "local",
         pool,
         member,
+        session_id = session_id.unwrap_or(""),
         status = response.status().as_u16(),
-        "v3 gateway response committed"
+        "v4 gateway response committed"
     );
     response
 }
@@ -295,6 +326,7 @@ pub(super) fn decorate_provider(
     plan: &RoutePlan,
     provider: &str,
     model: &str,
+    session_id: Option<&str>,
     request_id: &str,
 ) -> Response<Body> {
     let mut response = response.into_response();
@@ -308,6 +340,9 @@ pub(super) fn decorate_provider(
         TARGET_HEADER,
         &format!("provider:{provider}"),
     );
+    if let Some(session_id) = session_id {
+        insert_header(response.headers_mut(), SESSION_HEADER, session_id);
+    }
     insert_header(
         response.headers_mut(),
         OCTOROUTE_REQUEST_ID_HEADER,
@@ -322,8 +357,9 @@ pub(super) fn decorate_provider(
         destination = "cloud",
         provider,
         model,
+        session_id = session_id.unwrap_or(""),
         status = response.status().as_u16(),
-        "v3 gateway response committed"
+        "v4 gateway response committed"
     );
     response
 }
@@ -331,8 +367,10 @@ pub(super) fn decorate_provider(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gateway::fabric::ReasoningEffort;
-    use crate::gateway::fabric::transport::prepared_response_for_test;
+    use crate::gateway::fabric::{
+        PinPolicy, ReasoningEffort, RoutePrivacy, queue::RoutePriority,
+        transport::prepared_response_for_test,
+    };
     use std::collections::BTreeSet;
 
     fn gateway_header_names(response: &Response<Body>) -> BTreeSet<String> {
@@ -345,17 +383,16 @@ mod tests {
             .collect()
     }
 
-    /// The `Gateway response headers` contract in AGENTS.md names exactly the
-    /// headers `decorate_local` and `decorate_provider` actually emit, so an
-    /// agent reading the authoritative instructions cannot miss one or invent
-    /// one the runtime does not send. The emitted set is read from decorated
-    /// responses rather than listed by hand, so a header added to either
-    /// function without updating AGENTS.md fails here.
     #[test]
     fn agents_md_names_every_gateway_response_header() {
         let plan = RoutePlan {
             model: "auto-route".to_string(),
-            steps: Vec::new(),
+            privacy: RoutePrivacy::CloudAllowed,
+            tiers: Vec::new(),
+            pin_policy: PinPolicy::Strict,
+            require_lease: false,
+            priority: RoutePriority::Normal,
+            queue_timeout_ms: None,
             default_reasoning_effort: ReasoningEffort::Medium,
             fallback_on: Default::default(),
         };
@@ -365,6 +402,7 @@ mod tests {
             "workers",
             "member-a",
             "rev-1",
+            Some("sess-1"),
             "request-1",
         );
         let cloud = decorate_provider(
@@ -372,10 +410,20 @@ mod tests {
             &plan,
             "openrouter",
             "openrouter/auto",
+            Some("sess-2"),
             "request-2",
+        );
+        let rate_err = provider_state_error(
+            ProviderAdmissionState::BudgetExhausted,
+            "request-3",
+            Some(1_800_000_000),
+            1_799_999_900,
         );
         let emitted = gateway_header_names(&local)
             .union(&gateway_header_names(&cloud))
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .union(&gateway_header_names(&rate_err))
             .cloned()
             .collect::<BTreeSet<_>>();
 

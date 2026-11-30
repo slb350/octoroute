@@ -26,7 +26,7 @@ async fn an_orphan_ready_target_cannot_make_unservable_routes_ready() {
         .expect("workers pool")
         .enabled = false;
     for route in config.routes.values_mut() {
-        route.steps = vec![RouteTarget::LocalPool("workers".to_string())];
+        route.set_ordered_targets(vec![RouteTarget::LocalPool("workers".to_string())]);
     }
     let service = service_from_config(
         config,

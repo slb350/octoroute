@@ -9,6 +9,83 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.0.0] - 2026-11-29
+
+### Added
+
+- **Persistent SQLite WAL state store (`rusqlite`, bundled):** persists active
+  session/lane leases, multi-window quota snapshots, reactive 429 cooldowns,
+  TTL/until-reset admin overrides, and zero-prompt token usage events across
+  restarts with an in-memory write-through control-state cache and linearizable
+  batched usage writes.
+- **Control-plane HTTP API and CLI subcommands:** `POST/GET /v1/leases`,
+  `GET/DELETE /v1/leases/{id}`, `POST /v1/leases/{id}/heartbeat`,
+  `GET /v1/budget`, `GET /v1/usage`, `PUT /v1/providers/{name}/quota`,
+  `PUT/DELETE /v1/providers/{name}/override`, and `POST /v1/admin/reload`
+  (alongside `SIGHUP`), plus thin `octoroute budget|lease|quota|override|reload|usage`
+  CLI subcommands.
+- **Multi-protocol data plane:** native Anthropic Messages passthrough on
+  `POST /v1/messages` (accepting `Authorization: Bearer` or `x-api-key`) and
+  native OpenAI Responses passthrough on `POST /v1/responses`, alongside
+  `POST /v1/chat/completions` and client-filtered `GET /v1/models`.
+- **Session pinning and tiered routing:** default `pin_policy = "strict"` (never
+  silently switching provider or model mid-session), opt-in
+  `same_model_replica` and `allow_context_escalation` policies, explicit
+  `POST /v1/leases` plus implicit Turn-1 `X-Octoroute-Session` binding, ordered
+  `[[routing.routes.tiers]]` with `ordered`, `most_headroom`,
+  `soonest_reset_headroom`, and `least_lanes` strategies, `X-Octoroute-Exclude`
+  and `X-Octoroute-Job-Id` headers, and bounded priority queueing
+  (`queue_timeout_ms`, `max_queue_depth`).
+- **Quota hysteresis, squeeze curves, and reactive 429 cooldowns:** per-provider
+  multi-window `admit_cap_pct` / `hard_cap_pct` caps, declarative pre-reset
+  squeeze schedules, sandboxed `quota_command` polling, `budget_exhausted`
+  fallback trigger, and persistent reactive 429 cooldowns returning
+  `X-Octoroute-Reset-At` and `Retry-After`.
+- **Heterogeneous local pools and hardware groups:** pluggable `probe_mode`
+  (`llama_cpp`, `strata`, `omlx`, `openai_compatible`), `context_admission`
+  (`exact`, `estimate`, `skip`), shared `[[fabric.resource_groups]]` for
+  multi-model host concurrency and loaded-model affinity, and connect-time
+  DNS/IP CIDR validation (`server.trusted_local_cidrs`, optional
+  `server.local_ca_cert_path`) canonicalizing IPv4-mapped IPv6 addresses.
+- **Scoped static clients and hybrid fleet lanes:** `[[server.clients]]` with
+  `inference`, `orchestrator`, and `admin` roles, optional `allowed_routes`,
+  optional forced `privacy = "local_only"`, per-client `requests_per_minute`,
+  and `external_managed` provider lanes for non-proxied native CLIs.
+- **Zero-prompt passive token accounting and new Prometheus families:**
+  streaming JSON/SSE token extraction without logging prompts or completions,
+  plus `octoroute_fabric_tokens_total`, `octoroute_fabric_provider_quota_used_pct`,
+  `octoroute_fabric_provider_quota_cap_pct`, `octoroute_fabric_provider_quota_stale`,
+  `octoroute_fabric_provider_cooldown_active`, and
+  `octoroute_fabric_target_active_sessions`.
+
+### Changed
+
+- **Breaking configuration schema (`config_version = 4`):** replaces v3
+  `server.api_key_env` with `[[server.clients]]` and replaces flat
+  `routing.routes.steps` with ordered `[[routing.routes.tiers]]`; no v3
+  compatibility shim is retained.
+- **Anthropic OpenAI-translation ergonomics:** explicitly accepts
+  `stream_options` (`include_usage`), echoed assistant `reasoning_content`,
+  empty string `""` `tool` results (while `null` and `[]` continue to fail
+  closed), and tool function `strict: false` (`strict: true` continues to fail
+  closed).
+- **Readiness detail authorization and systemd unit:** `GET /health/ready` and
+  `/health` now return per-pool and per-provider breakdowns only to
+  `orchestrator`+ callers (and report `degraded` when a configured quota window
+  is stale); `deploy/octoroute.service` adds `StateDirectory=octoroute octoroute/codex`
+  and `ExecReload=/bin/kill -HUP $MAINPID`.
+- **Canary script:** replaced `scripts/v3-canary.sh` with `scripts/v4-canary.sh`
+  validating `config_version: 4` and optional `/v1/budget` verification.
+
+### Security
+
+- Upgraded bundled SQLite via `rusqlite 0.43` (`libsqlite3-sys 0.40.0`,
+  `default-features = false, features = ["bundled"]`), staying free of
+  `RUSTSEC-2026-0459` with zero `cargo audit` advisories.
+- Enforced connect-time DNS/IP CIDR validation on local pool HTTP clients,
+  rejected `/0` wildcard CIDRs and `.`/`..` identifiers, and isolated
+  `quota_command` subprocesses in allowlisted process groups.
+
 ## [3.1.1] - 2026-11-29
 
 ### Changed

@@ -95,10 +95,10 @@ async fn a_provider_redirect_is_a_precommit_failure_and_is_never_followed() {
         .routes
         .get_mut("cloud-sota")
         .expect("cloud route")
-        .steps = vec![
-        RouteTarget::Provider("kimi".to_string()),
-        RouteTarget::Provider("openrouter".to_string()),
-    ];
+        .set_ordered_targets(vec![
+            RouteTarget::Provider("kimi".to_string()),
+            RouteTarget::Provider("openrouter".to_string()),
+        ]);
     let service = service_from_config(
         config,
         TestEnvironment::default()

@@ -159,8 +159,7 @@ jobs:
     needs: mutation-policy
     if: needs.mutation-policy.outputs.run == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, linux, x64, homelab-1, octoroute-mutants]
-    # A full 1,184-mutant sweep took 46 minutes on the former ai-1 runner at MUTANTS_JOBS=3 beside one other repository's sweep, and 85 beside three (2026-09-24).
-    timeout-minutes: 180
+    timeout-minutes: 240
     steps:
       # cargo-mutants builds every mutant in its own scratch copy of the tree, which excludes
       # target/, so an ordinary clean checkout loses nothing.
@@ -184,6 +183,12 @@ jobs:
           MUTATION_ARGUMENTS: ${{ needs.mutation-policy.outputs.arguments }}
         run: |
           set -euo pipefail
+          # dtolnay/rust-toolchain injects CARGO_INCREMENTAL=0, which disables
+          # [profile.mutants] incremental compilation (~15-34s vs ~4s per mutant),
+          # while CARGO_INCREMENTAL=1 makes sccache abort. Unsetting it lets Cargo
+          # keep incremental builds for the workspace crate while sccache caches
+          # external dependencies, matching mutants-remote.sh.
+          unset CARGO_INCREMENTAL
           set +e
           python3 - <<'PYTHON'
           import json

@@ -23,6 +23,7 @@ use futures_core::Stream;
 use futures_util::{StreamExt, stream};
 use reqwest::Client;
 use std::{
+    any::Any,
     collections::VecDeque,
     convert::Infallible,
     future::Future,
@@ -32,27 +33,21 @@ use std::{
     time::Duration,
 };
 use thiserror::Error;
-use tokio::sync::OwnedSemaphorePermit;
 
 const OPENROUTER_TITLE: &str = "x-openrouter-title";
-/// Bound on a provider response Octoroute has to buffer whole before it can
-/// translate it.
-pub(super) const MAX_TRANSLATED_RESPONSE_BYTES: usize = 16_777_216; // 16 MiB
+pub(super) const MAX_TRANSLATED_RESPONSE_BYTES: usize = 16_777_216;
+const MAX_ERROR_RESPONSE_BYTES: usize = 65_536;
 
-/// Bound on an upstream error body.
-///
-/// `open_ai_error_body` keeps at most `MAX_ERROR_MESSAGE_BYTES` of it, and this
-/// path is taken by every request during an outage, so reading it under the
-/// 16 MiB success bound would buy nothing and cost a full read of whatever error
-/// page the provider emits.
-const MAX_ERROR_RESPONSE_BYTES: usize = 65_536; // 64 KiB
+/// Type-erased permit guard held through the full upstream response stream lifetime.
+pub(crate) struct PermitGuard(#[allow(dead_code)] Box<dyn Any + Send + Sync>);
+
+impl PermitGuard {
+    pub(crate) fn new<T: Send + Sync + 'static>(permit: T) -> Self {
+        Self(Box::new(permit))
+    }
+}
 
 /// The two deadlines one upstream attempt is bounded by.
-///
-/// `total` covers the complete response and is legitimately long. `first_byte`
-/// bounds how long a hung upstream may hold the member and inbound permits
-/// before the route falls forward; it is `None` when the operator has not
-/// measured one, and Octoroute then invents no deadline.
 #[derive(Debug, Clone, Copy)]
 pub struct UpstreamDeadlines {
     pub total: Duration,
@@ -67,7 +62,6 @@ impl UpstreamDeadlines {
         }
     }
 
-    /// Await `operation` under the first-byte deadline, if one is configured.
     pub(super) async fn hold_first_byte<T>(
         self,
         operation: impl Future<Output = Result<T, FabricTransportError>>,
@@ -81,37 +75,44 @@ impl UpstreamDeadlines {
     }
 }
 
-/// Testable v3 transport contract shared by every backend.
+/// Testable v4 transport contract shared by every backend.
 pub trait FabricUpstreamTransport: Send + Sync {
     type Error: std::error::Error + Send + Sync + 'static;
 
-    /// Dispatch one selected local member and stop before client commitment.
     fn local(
         &self,
         lease: PoolLease,
     ) -> impl Future<Output = Result<PreparedUpstreamResponse, Self::Error>> + Send;
 
-    /// Dispatch one selected provider and stop before client commitment.
     fn provider(
         &self,
         lease: ProviderLease,
     ) -> impl Future<Output = Result<PreparedUpstreamResponse, Self::Error>> + Send;
 }
 
-/// Production v3 transport with held-first-byte semantics for every backend.
+/// Production v4 transport with separate pooled local (CIDR-guarded) and cloud clients.
 #[derive(Clone)]
 pub struct FabricTransport {
-    client: Client,
+    local_client: Client,
+    provider_client: Client,
 }
 
 impl FabricTransport {
-    /// Build a transport over the gateway's one pooled client.
-    ///
-    /// The only constructor: every upstream shares one client, so a transport
-    /// that builds its own would defeat the shared connection and TLS session
-    /// pool.
+    /// Build a transport sharing one client (primarily for unit tests).
+    #[cfg(test)]
     pub(crate) fn with_client(client: Client) -> Self {
-        Self { client }
+        Self {
+            local_client: client.clone(),
+            provider_client: client,
+        }
+    }
+
+    /// Build a transport with a dedicated CIDR-guarded local client and cloud client.
+    pub(crate) fn with_clients(local_client: Client, provider_client: Client) -> Self {
+        Self {
+            local_client,
+            provider_client,
+        }
     }
 }
 
@@ -119,9 +120,9 @@ impl FabricUpstreamTransport for FabricTransport {
     type Error = FabricTransportError;
 
     async fn local(&self, lease: PoolLease) -> Result<PreparedUpstreamResponse, Self::Error> {
-        let (chat_url, api_key, request_body, deadlines, permit) = lease.into_transport_parts();
+        let (chat_url, api_key, request_body, deadlines, permits) = lease.into_transport_parts();
         let request = authorized(
-            self.client
+            self.local_client
                 .post(chat_url)
                 .timeout(deadlines.total)
                 .header(CONTENT_TYPE, "application/json")
@@ -130,7 +131,13 @@ impl FabricUpstreamTransport for FabricTransport {
         )
         .build()
         .map_err(FabricTransportError::BuildRequest)?;
-        execute_passthrough(&self.client, request, deadlines, permit).await
+        execute_passthrough(
+            &self.local_client,
+            request,
+            deadlines,
+            PermitGuard::new(permits),
+        )
+        .await
     }
 
     async fn provider(
@@ -138,19 +145,14 @@ impl FabricUpstreamTransport for FabricTransport {
         lease: ProviderLease,
     ) -> Result<PreparedUpstreamResponse, Self::Error> {
         let (dispatch, deadlines, permit) = lease.into_transport_parts();
+        let guard = PermitGuard::new(permit);
         let operation = async {
             match dispatch {
                 ProviderDispatch::Http(dispatch) => {
-                    dispatch_http(&self.client, dispatch, deadlines, permit).await
+                    dispatch_http(&self.provider_client, dispatch, deadlines, guard).await
                 }
                 ProviderDispatch::Codex(request) => {
                     let stream = request.stream;
-                    // The CLI answers in one final message, so its first
-                    // client-visible byte is the whole run: `first_byte_timeout_ms`
-                    // bounds how long a stuck `codex exec` may hold the provider
-                    // and inbound permits before the route falls forward. Without
-                    // this the setting is accepted for a `codex_cli` provider and
-                    // silently ignored.
                     let bytes = deadlines
                         .hold_first_byte(async {
                             codex::execute(request)
@@ -166,7 +168,7 @@ impl FabricUpstreamTransport for FabricTransport {
                             "application/json"
                         },
                         bytes,
-                        permit,
+                        guard,
                     ))
                 }
             }
@@ -181,14 +183,13 @@ async fn dispatch_http(
     client: &Client,
     dispatch: HttpProviderDispatch,
     deadlines: UpstreamDeadlines,
-    permit: OwnedSemaphorePermit,
+    guard: PermitGuard,
 ) -> Result<PreparedUpstreamResponse, FabricTransportError> {
     let mut request = client
         .post(dispatch.url)
         .timeout(deadlines.total)
         .header(CONTENT_TYPE, "application/json")
         .body(dispatch.body);
-    // The same mapping the readiness probe uses; see `provider::authorize_http`.
     request = authorize_http(request, &dispatch.api_key, dispatch.adapter.protocol());
     if dispatch.openrouter_profile {
         request = request.header(OPENROUTER_TITLE, "Octoroute");
@@ -204,17 +205,13 @@ async fn dispatch_http(
                 .map_err(FabricTransportError::Send)?;
             reject_redirect(&response)?;
             match dispatch.adapter {
-                ProviderHttpAdapter::OpenAi => {
-                    PendingUpstreamResponse::new(response, permit)
+                ProviderHttpAdapter::Passthrough(_) => {
+                    PendingUpstreamResponse::new(response, guard)
                         .prepare_passthrough()
                         .await
                 }
-                ProviderHttpAdapter::Anthropic { stream } => {
-                    // Wider than passthrough on purpose. A non-streaming
-                    // Anthropic response has to be read in full before any of
-                    // it can be translated, so there is no client-visible first
-                    // byte until the whole upstream body has arrived.
-                    prepare_anthropic(response, &dispatch.model, stream, permit).await
+                ProviderHttpAdapter::AnthropicTranslate { stream } => {
+                    prepare_anthropic(response, &dispatch.model, stream, guard).await
                 }
             }
         })
@@ -225,7 +222,7 @@ pub(super) async fn execute_passthrough(
     client: &Client,
     request: reqwest::Request,
     deadlines: UpstreamDeadlines,
-    permit: OwnedSemaphorePermit,
+    guard: PermitGuard,
 ) -> Result<PreparedUpstreamResponse, FabricTransportError> {
     deadlines
         .hold_first_byte(async {
@@ -234,22 +231,21 @@ pub(super) async fn execute_passthrough(
                 .await
                 .map_err(FabricTransportError::Send)?;
             reject_redirect(&response)?;
-            PendingUpstreamResponse::new(response, permit)
+            PendingUpstreamResponse::new(response, guard)
                 .prepare_passthrough()
                 .await
         })
         .await
 }
 
-/// Upstream response whose headers are available but body is not committed.
 struct PendingUpstreamResponse {
     response: reqwest::Response,
-    permit: OwnedSemaphorePermit,
+    guard: PermitGuard,
 }
 
 impl PendingUpstreamResponse {
-    fn new(response: reqwest::Response, permit: OwnedSemaphorePermit) -> Self {
-        Self { response, permit }
+    fn new(response: reqwest::Response, guard: PermitGuard) -> Self {
+        Self { response, guard }
     }
 
     async fn prepare_passthrough(
@@ -265,7 +261,7 @@ impl PendingUpstreamResponse {
         let stream = HeldBodyStream {
             first,
             remaining: Box::pin(self.response.bytes_stream()),
-            _permit: self.permit,
+            _guard: self.guard,
         };
         let mut response = Response::new(Body::from_stream(stream));
         *response.status_mut() = status;
@@ -278,10 +274,11 @@ async fn prepare_anthropic(
     response: reqwest::Response,
     model: &str,
     stream: bool,
-    permit: OwnedSemaphorePermit,
+    guard: PermitGuard,
 ) -> Result<PreparedUpstreamResponse, FabricTransportError> {
     let status = response.status();
     if !status.is_success() {
+        let headers = safe_response_headers(response.headers());
         let code = match status {
             StatusCode::TOO_MANY_REQUESTS => "provider_rate_limited",
             status if is_upstream_credential_rejection(status) => "provider_authentication_failed",
@@ -298,15 +295,20 @@ async fn prepare_anthropic(
             model,
             "anthropic provider returned an error response"
         );
-        return Ok(PreparedUpstreamResponse::from_bytes(
-            status,
-            "application/json",
-            body,
-            permit,
-        ));
+        let mut prepared =
+            PreparedUpstreamResponse::from_bytes(status, "application/json", body, guard);
+        for (name, value) in &headers {
+            if name != CONTENT_TYPE {
+                prepared
+                    .response
+                    .headers_mut()
+                    .append(name.clone(), value.clone());
+            }
+        }
+        return Ok(prepared);
     }
     if stream {
-        return prepare_anthropic_stream(response, model, permit).await;
+        return prepare_anthropic_stream(response, model, guard).await;
     }
     let body = read_bounded(response, MAX_TRANSLATED_RESPONSE_BYTES).await?;
     let body = anthropic::translate_message_response(&body, model)
@@ -315,7 +317,7 @@ async fn prepare_anthropic(
         status,
         "application/json",
         body,
-        permit,
+        guard,
     ))
 }
 
@@ -324,15 +326,15 @@ pub(super) async fn prepare_anthropic_for_test(
     response: reqwest::Response,
     model: &str,
     stream: bool,
-    permit: OwnedSemaphorePermit,
+    guard: PermitGuard,
 ) -> Result<PreparedUpstreamResponse, FabricTransportError> {
-    prepare_anthropic(response, model, stream, permit).await
+    prepare_anthropic(response, model, stream, guard).await
 }
 
 async fn prepare_anthropic_stream(
     response: reqwest::Response,
     model: &str,
-    permit: OwnedSemaphorePermit,
+    guard: PermitGuard,
 ) -> Result<PreparedUpstreamResponse, FabricTransportError> {
     let status = response.status();
     let mut headers = safe_response_headers(response.headers());
@@ -342,7 +344,7 @@ async fn prepare_anthropic_stream(
         translator: AnthropicSseTranslator::new(model),
         queued: VecDeque::new(),
         finished: false,
-        _permit: permit,
+        _guard: guard,
     };
     let first = match state.next_output().await {
         Some(Ok(bytes)) => bytes,
@@ -363,7 +365,7 @@ struct AnthropicStreamState {
     translator: AnthropicSseTranslator,
     queued: VecDeque<Bytes>,
     finished: bool,
-    _permit: OwnedSemaphorePermit,
+    _guard: PermitGuard,
 }
 
 impl AnthropicStreamState {
@@ -403,8 +405,6 @@ impl AnthropicStreamState {
     }
 }
 
-/// Read a whole upstream body under `limit`, distinguishing the two ways it can
-/// fail.
 pub(super) async fn read_bounded(
     response: reqwest::Response,
     limit: usize,
@@ -412,8 +412,6 @@ pub(super) async fn read_bounded(
     bounded_response::read(response, limit)
         .await
         .map_err(|error| match error {
-            // Only a read failure before any byte arrived is a first-byte
-            // failure. A truncated response has a different operator cause.
             BoundedResponseError::Read {
                 source,
                 after_body: false,
@@ -432,12 +430,14 @@ pub struct PreparedUpstreamResponse {
 }
 
 impl PreparedUpstreamResponse {
-    /// Upstream status available before client commitment.
     pub fn status(&self) -> StatusCode {
         self.response.status()
     }
 
-    /// Consume the wrapper and return the complete HTTP response.
+    pub fn headers(&self) -> &HeaderMap {
+        self.response.headers()
+    }
+
     pub fn into_response(self) -> Response<Body> {
         self.response
     }
@@ -446,11 +446,11 @@ impl PreparedUpstreamResponse {
         status: StatusCode,
         content_type: &'static str,
         bytes: Bytes,
-        permit: OwnedSemaphorePermit,
+        guard: PermitGuard,
     ) -> Self {
         let stream = HeldBytesStream {
             bytes: Some(bytes),
-            _permit: permit,
+            _guard: guard,
         };
         let mut response = Response::new(Body::from_stream(stream));
         *response.status_mut() = status;
@@ -461,19 +461,20 @@ impl PreparedUpstreamResponse {
     }
 }
 
-/// An empty 200 response, holding a permit of its own, for decoration tests.
 #[cfg(test)]
 pub(super) fn prepared_response_for_test() -> PreparedUpstreamResponse {
-    let permit = std::sync::Arc::new(tokio::sync::Semaphore::new(1))
-        .try_acquire_owned()
-        .expect("a fresh semaphore has a permit");
-    PreparedUpstreamResponse::from_bytes(StatusCode::OK, "application/json", Bytes::new(), permit)
+    PreparedUpstreamResponse::from_bytes(
+        StatusCode::OK,
+        "application/json",
+        Bytes::new(),
+        PermitGuard::new(()),
+    )
 }
 
 struct HeldBodyStream {
     first: Option<Bytes>,
     remaining: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
-    _permit: OwnedSemaphorePermit,
+    _guard: PermitGuard,
 }
 
 impl Stream for HeldBodyStream {
@@ -489,7 +490,7 @@ impl Stream for HeldBodyStream {
 
 struct HeldBytesStream {
     bytes: Option<Bytes>,
-    _permit: OwnedSemaphorePermit,
+    _guard: PermitGuard,
 }
 
 impl Stream for HeldBytesStream {
@@ -500,7 +501,6 @@ impl Stream for HeldBytesStream {
     }
 }
 
-/// Safe transport construction and pre-commit I/O failures.
 #[derive(Debug, Error)]
 pub enum FabricTransportError {
     #[error("could not build gateway HTTP client")]
@@ -527,11 +527,6 @@ pub enum FabricTransportError {
     FirstByteTimeout,
 }
 
-/// Refuse a 3xx before any adapter treats it as a real answer.
-///
-/// The shared client does not follow redirects, so a 3xx means the configured
-/// endpoint is pointing somewhere the operator did not configure. It is a
-/// pre-commit failure, which lets the route fall forward to its next step.
 fn reject_redirect(response: &reqwest::Response) -> Result<(), FabricTransportError> {
     if response.status().is_redirection() {
         tracing::warn!(
@@ -543,13 +538,6 @@ fn reject_redirect(response: &reqwest::Response) -> Result<(), FabricTransportEr
     Ok(())
 }
 
-/// Rebuild the client-visible response headers from a fixed allowlist.
-///
-/// `x-request-id` is deliberately absent. The gateway sets its own on every
-/// response and only when the header is not already present, so forwarding the
-/// upstream's would let an upstream claim the gateway's correlation id.
-/// Upstream identifiers still reach the client through `x-generation-id` and
-/// `openai-request-id`.
 pub(super) fn safe_response_headers(source: &HeaderMap) -> HeaderMap {
     const ALLOWED: [HeaderName; 14] = [
         CONTENT_TYPE,

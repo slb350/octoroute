@@ -1,26 +1,41 @@
 //! Shared fixtures and cached test clients for the fabric test suite.
 
 use super::{FabricConfig, FabricGatewayService, FabricTransport};
-use crate::gateway::{env::Environment, http_client};
-use reqwest::Client;
+use crate::gateway::env::Environment;
+use reqwest::{Client, redirect::Policy};
 use std::sync::OnceLock;
 
-/// One pooled rustls client shared across unit tests so each test does not
-/// rebuild the Mozilla root store from scratch.
+/// One rustls client shared across unit tests so each test does not rebuild
+/// the Mozilla root store from scratch.
+///
+/// Idle connection pooling is disabled because every `#[tokio::test]` runs on
+/// its own short-lived `current_thread` runtime: an idle keep-alive socket from
+/// a finished test belongs to a shut-down runtime, so reusing it when a later
+/// `MockServer` binds a recycled ephemeral port causes a spurious transport
+/// error.
 pub(super) fn shared_http_client() -> Client {
     static CLIENT: OnceLock<Client> = OnceLock::new();
     CLIENT
-        .get_or_init(|| http_client::build().expect("shared test HTTP client"))
+        .get_or_init(|| {
+            Client::builder()
+                .no_proxy()
+                .redirect(Policy::none())
+                .pool_max_idle_per_host(0)
+                .build()
+                .expect("shared test HTTP client")
+        })
         .clone()
 }
 
-/// The parsed repository `config.toml`, cached once per test process.
+/// The parsed repository `config.toml` (with `:memory:` state DB for isolated tests).
 pub(super) fn example_config() -> FabricConfig {
     static CONFIG: OnceLock<FabricConfig> = OnceLock::new();
     CONFIG
         .get_or_init(|| {
-            FabricConfig::from_toml(include_str!("../../../config.toml"))
-                .expect("repository example")
+            let mut config = FabricConfig::from_toml(include_str!("../../../config.toml"))
+                .expect("repository example");
+            config.server.state_db = ":memory:".to_string();
+            config
         })
         .clone()
 }

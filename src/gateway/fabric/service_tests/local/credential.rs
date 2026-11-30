@@ -30,10 +30,10 @@ async fn local_credential_rejection_falls_forward_when_the_route_opts_in() {
     let endpoint = Url::parse(&format!("{}/", server.uri())).expect("mock provider URL");
     set_provider_endpoint(&mut config, "openrouter", endpoint);
     let route = config.routes.get_mut("auto-route").expect("auto route");
-    route.steps = vec![
+    route.set_ordered_targets(vec![
         RouteTarget::LocalPool("workers".to_string()),
         RouteTarget::Provider("openrouter".to_string()),
-    ];
+    ]);
     route.fallback_on.insert(FallbackTrigger::Unauthenticated);
     let service = service_from_config(
         config,
