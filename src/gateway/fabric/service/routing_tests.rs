@@ -117,9 +117,23 @@ async fn concurrent_turn_one_races_touch_guard_and_replica_rebind_are_exact() {
     assert_eq!(rebound.member_name.as_deref(), Some("worker-1"));
     assert_eq!(rebound.resource_group.as_deref(), Some("supervisor-host"));
 
-    // 2. Pinned turn touch guard: old last_activity_at OR shorter expires_at each triggers touch_lease.
+    // 2. Pinned turn touch guard: pass exact `now` directly so wall-clock ticks cannot short-circuit
+    //    `lease.last_activity_at != now || lease.expires_at != next_expires_at`.
+    let client = runtime
+        .authenticator
+        .authorize(&auth_headers(), false)
+        .expect("client");
+    let cloud_req = GatewayRequest::parse(
+        br#"{"model":"cloud-sota","messages":[{"role":"user","content":"hi"}]}"#,
+    )
+    .expect("req");
+    let cloud_plan = runtime
+        .config
+        .route_plan("cloud-sota", false)
+        .expect("plan");
     for (id, created, lease_ttl) in [("touch-act", now - 5, ttl + 5), ("touch-exp", now, 60)] {
-        svc.store
+        let lease = svc
+            .store
             .try_acquire_lease(&NewLeaseRequest {
                 lease_id: id.to_string(),
                 client_name: "default".to_string(),
@@ -140,33 +154,30 @@ async fn concurrent_turn_one_races_touch_guard_and_replica_rebind_are_exact() {
                 group_max_sessions: None,
             })
             .expect("seed touch lease");
-        let mut h = auth_headers();
-        h.insert(
-            "x-octoroute-session",
-            HeaderValue::from_str(id).expect("hdr"),
-        );
+        let directives = RequestDirectives {
+            session_id: Some(id.to_string()),
+            ..Default::default()
+        };
+        let ctx = super::routing::DispatchContext {
+            client: &client,
+            directives: &directives,
+            request_id: "req-touch",
+            started_at: Instant::now(),
+            skip_implicit_lease: false,
+        };
         let r = svc
-            .handle_chat(
-                &h,
-                Bytes::from_static(
-                    br#"{"model":"cloud-sota","messages":[{"role":"user","content":"hi"}]}"#,
-                ),
-            )
+            .dispatch_pinned_lease(&runtime, &cloud_req, &cloud_plan, &lease, &ctx, now)
             .await;
         assert_eq!(r.status(), StatusCode::OK);
         drop(r);
         let updated = svc.store.get_lease(id).expect("get").expect("some");
-        assert!(updated.last_activity_at >= now);
-        assert!(updated.expires_at >= now + ttl);
+        assert_eq!(updated.last_activity_at, now, "{id} last_activity_at");
+        assert_eq!(updated.expires_at, now + ttl, "{id} expires_at");
     }
 
     // 3. Direct Turn-1 DuplicateLease races in local_step and provider_step.
     let worker_req = GatewayRequest::parse(&worker_body).expect("req");
     let worker_plan = runtime.config.route_plan("worker", true).expect("plan");
-    let client = runtime
-        .authenticator
-        .authorize(&auth_headers(), false)
-        .expect("client");
     for (id, kind, target, member, expect_status) in [
         (
             "lr-match",
@@ -249,14 +260,6 @@ async fn concurrent_turn_one_races_touch_guard_and_replica_rebind_are_exact() {
         drop(resp);
     }
 
-    let cloud_req = GatewayRequest::parse(
-        br#"{"model":"cloud-sota","messages":[{"role":"user","content":"hi"}]}"#,
-    )
-    .expect("req");
-    let cloud_plan = runtime
-        .config
-        .route_plan("cloud-sota", false)
-        .expect("plan");
     for (id, kind, target, expect_status) in [
         ("pr-match", "provider", "zai", StatusCode::OK),
         ("pr-kind", "pool", "zai", StatusCode::CONFLICT),

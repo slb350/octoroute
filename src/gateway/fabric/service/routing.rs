@@ -133,7 +133,7 @@ where
             .await
     }
 
-    async fn dispatch_pinned_lease(
+    pub(super) async fn dispatch_pinned_lease(
         &self,
         runtime: &LiveRuntime,
         request: &GatewayRequest,
