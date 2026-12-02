@@ -46,8 +46,9 @@ in-flight streams.
 One embedded SQLite database in WAL mode (`server.state_db`, default
 `octoroute-state.sqlite`, or `:memory:` for tests) persists:
 
-- `leases`: explicit (`POST /v1/leases`) and implicit (`X-Octoroute-Session`)
-  pinned lanes with atomic per-target and per-resource-group concurrency checks;
+- `leases`: explicit (`POST /v1/leases`) and implicit (`X-Octoroute-Session` or
+  fallback `x-opencode-session`) pinned lanes with atomic per-target and
+  per-resource-group concurrency checks;
 - `quota_snapshots`: multi-window observed subscription usage (`used_pct`,
   `resets_at`, `source`, `observed_at`) from `quota.command` pollers or
   `PUT /v1/providers/{name}/quota`;

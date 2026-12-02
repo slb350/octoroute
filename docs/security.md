@@ -59,16 +59,24 @@ Tailscale). Hostnames (including homelab DNS names over HTTPS with optional
 `server.local_ca_cert_path`) are permitted only when every resolved address
 falls inside the trusted local boundary, blocking DNS rebinding to public IPs.
 
-## Provider transport & OpenRouter policy
+## Provider transport & provider profiles
 
 External HTTP providers require absolute HTTPS endpoints without embedded
-credentials, queries, or fragments, and upstream redirects are refused so custom
-headers (`x-api-key`) can never cross origins.
+credentials, queries, or fragments, send `User-Agent: octoroute/<version>`, and
+refuse upstream redirects so custom headers (`x-api-key`) can never cross
+origins.
 
 `profile = "open_router_auto"` enforces the server-owned `auto-router` plugin
 (`cost_tier = "low"`) and strips client-controlled steering fields
 (`allowed_models`, `excluded_models`, `cost_quality_tradeoff`, `enabled`,
 `pin_model`).
+
+`profile = "opencode_go"` requires a validated per-conversation session ID
+(from `X-Octoroute-Session`, or fallback `x-opencode-session` when
+`X-Octoroute-Session` is absent) before taking a permit or resolving
+credentials, fails closed as `incompatible` when no session ID is present, and
+forwards that bounded identifier upstream in `x-opencode-session` only for
+`opencode_go` providers.
 
 ## Zero prompt logging & bounded state
 

@@ -46,9 +46,10 @@ resolves provider credentials or discloses prompts to cloud targets.
   TTL/until-reset overrides (`PUT/DELETE /v1/providers/{name}/override`), and
   live config reload (`POST /v1/admin/reload` and `SIGHUP`).
 - **Strict session pinning by default:** `pin_policy = "strict"` guarantees
-  Turns 2..N of a bound session (`X-Octoroute-Session` or explicit lease) never
-  silently switch provider or model. Opt-in `same_model_replica` and
-  `allow_context_escalation` policies are available per route.
+  Turns 2..N of a bound session (`X-Octoroute-Session`, fallback
+  `x-opencode-session`, or explicit lease) never silently switch provider or
+  model. Opt-in `same_model_replica` and `allow_context_escalation` policies are
+  available per route.
 - **Quota hysteresis, squeeze curves, and reactive 429 cooldowns:** per-provider
   multi-window `admit_cap_pct` / `hard_cap_pct` caps, declarative pre-reset
   squeeze schedules, sandboxed `quota_command` polling, and persistent 429
@@ -67,7 +68,9 @@ resolves provider credentials or discloses prompts to cloud targets.
   `orchestrator`, and `admin` roles, optional `allowed_routes`, optional forced
   `privacy = "local_only"`, and per-client `requests_per_minute`.
 - **Hybrid fleet support:** OpenAI-compatible HTTP, OpenAI Responses HTTP,
-  Anthropic native/translated HTTP, locked-down one-shot `codex_cli`, and
+  Anthropic native/translated HTTP, HTTP provider profiles (`open_router_auto`
+  and `opencode_go` with `x-opencode-session` forwarding and
+  `User-Agent: octoroute/<version>`), locked-down one-shot `codex_cli`, and
   `external_managed` native CLI lanes (`pi` Codex, Claude Code).
 - **Zero-prompt passive accounting and bounded Prometheus metrics:** in-memory
   JSON/SSE token tapping, cached bounded provider readiness probes, and

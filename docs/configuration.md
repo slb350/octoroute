@@ -123,7 +123,7 @@ readiness_ttl_ms = 30000
 readiness_timeout_ms = 30000
 # reasoning_effort = "high"
 # temperature = 0.2
-# profile = "open_router_auto"  # open_ai only
+# profile = "open_router_auto"  # open_ai only; or "opencode_go" for OpenCode Go HTTP providers
 
 # Optional quota poller & hysteresis/squeeze windows
 # quota_command = ["/usr/local/bin/check-kimi-quota"]
@@ -140,6 +140,14 @@ squeeze = [
   { before_reset_hours = 4.0, admit_cap_pct = 95.0, hard_cap_pct = 98.0 },
 ]
 ```
+
+Setting `profile = "opencode_go"` on an HTTP provider requires a validated
+per-conversation session ID (`X-Octoroute-Session` or fallback
+`x-opencode-session`) before taking a permit or resolving credentials, fails
+closed as `incompatible` when no session ID is present (so multi-step routes
+with `"incompatible"` in `fallback_on` fall forward cleanly), and forwards that
+ID upstream in `x-opencode-session`. All pooled cloud HTTP requests and
+readiness probes send `User-Agent: octoroute/<version>`.
 
 ### Codex CLI (`kind = "codex_cli"`)
 

@@ -39,6 +39,7 @@ All inference endpoints accept bounded control headers:
 | --- | --- |
 | `X-Octoroute-Privacy: local-only` | Strip all cloud provider tiers before admission (400 on `cloud_only` routes) |
 | `X-Octoroute-Session: <id>` | Bind to an active lease from `POST /v1/leases`, or implicitly pin on Turn 1 |
+| `x-opencode-session: <id>` | Fallback session ID when `X-Octoroute-Session` is absent (same 1..=128 bounded identifier rules); forwarded upstream on `profile = "opencode_go"` providers |
 | `X-Octoroute-Job: <id>` | Tag passive SQLite token usage rows for per-job accounting |
 | `X-Octoroute-Exclude-Targets: <csv>` | Exclude `pool:<name>`, `provider:<name>`, or `<provider>` (e.g. no-self-review) |
 | `X-Octoroute-Exclude-Provider: <name>` | Shorthand single-provider exclusion |
