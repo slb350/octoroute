@@ -397,27 +397,34 @@ sweep, so every mutant inside it reports missed without any test being at
 fault. Express platform differences as cfg'd blocks inside shared,
 always-compiled functions, as `process_group.rs` does.
 
-Ordinary CI inspects the complete pushed or pull-request diff before allocating
-the mutation runner. Added, changed, deleted, or renamed tests qualify: inline
-test changes select their owning production source file, and sibling unit-test
-modules under `src/` (`*_tests.rs`, `<mod>/tests.rs`, `<mod>/mutation_tests.rs`,
-`<mod>/tests/*.rs`) resolve to their owning production file(s) or module
-directory; cross-cutting suites (`tests/`, `service_tests/`), shared test
-fixtures (`test_support.rs`), deleted tests, `.cargo/mutants.toml`, and doctests
-require the full tree. Production-only changes skip mutation. One Python
-classifier owns this policy and publishes the runner arguments once; Git fixture
-checks run with workflow tests rather than in every Cargo mutation test
-invocation. Manual dispatch and the monthly schedule on the fifth at 09:17 UTC
-always run the full sweep. Scheduled and manual runs omit ordinary CI jobs.
-Failures retain only the three bounded repair reports for Jobsy's
-`octoroute-mutation-repair` job, which repairs the survivors through a draft
-pull request on the sixth.
+Ordinary CI inspects the pull-request diff before allocating the mutation
+runner and skips mutation testing on `push` to `main` (eliminating duplicate
+post-merge sweeps). On `pull_request`, changes to non-test production code under
+`src/` run diff-scoped (`--in-diff`), split cleanly between library targets and
+`src/main.rs`; if a production diff has zero mutable lines (e.g., visibility
+widening for a repair) alongside changed unit tests, CI falls back to `--file`
+on the tests' owning production file(s). Unit-test-only PRs (inline tests or
+mapped sibling modules under `src/`, including `*_tests.rs`, `<mod>/tests.rs`,
+`<mod>/mutation_tests.rs`, `<mod>/tests/*.rs`, and `<mod>_tests/*.rs`) run
+`--file` on their owning production file(s). Docs, dependencies, and
+cross-cutting test/fixture-only PRs skip on the PR rather than escalating to a
+full sweep. One Python classifier (`scripts/mutants_scope.py`) owns this policy
+and `scripts/mutants_ci.py` executes the split passes and merges repair reports;
+Git fixture checks run with workflow tests rather than in every Cargo mutation
+test invocation. Manual dispatch and the monthly schedule on the fifth at 09:17
+UTC always run the full library + binary sweep. Scheduled and manual runs omit
+ordinary CI jobs. Failures retain only the three bounded repair reports for
+Jobsy's `octoroute-mutation-repair` job, which repairs the survivors through a
+draft pull request on the sixth.
 
-- `.cargo/mutants.toml` configures `test_tool = "nextest"` (fail-fast per
-  mutant), `profile = "mutants"` (`debug = 0`, keeping incremental compilation
-  so workers only recompile the mutated module while `sccache` caches external
-  dependencies), and excludes `tests/source_hygiene.rs` (static convention
-  checks that catch zero runtime mutants).
+- `.cargo/mutants.toml` configures library mutation (`exclude_globs =
+  ["src/main.rs"]`, `additional_cargo_args = ["--lib", "--test", "gateway"]`),
+  `test_tool = "nextest"` (fail-fast per mutant), and `profile = "mutants"`
+  (`debug = 0`, keeping incremental compilation while `sccache` caches external
+  dependencies). `.cargo/mutants-bin.toml` covers `src/main.rs` separately with
+  `--bins --test main_process` so library mutants skip compiling and linking
+  the executable and process suite, and `tests/source_hygiene.rs` is always
+  excluded. `scripts/mutants-run.sh` uses `--minimum-test-timeout 15`.
 - The verdict is `missed.txt`, not the exit code: cargo-mutants returns exit 3
   (Timeout) in preference to exit 2 (FoundProblems). `scripts/mutants-run.sh`
   owns that decision.

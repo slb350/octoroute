@@ -1,10 +1,25 @@
-"""Classify a complete GitHub diff as no mutation work, owning files, or full."""
+"""Classify a GitHub event as no mutation work, PR diff, owning files, or full.
+
+Policy:
+- `schedule` and `workflow_dispatch` always run the full library + binary sweep.
+- `push` skips mutation testing (PRs already gate changes; scheduled sweeps cover
+  the full tree and avoid duplicate post-merge runs).
+- `pull_request` never auto-escalates to a full sweep:
+  * If non-test production code under `src/` changed, run diff-scoped mutation
+    (`--in-diff`) split cleanly between library targets and `src/main.rs`.
+  * Otherwise, if in-tree unit tests changed (inline or mapped sibling modules),
+    run `--file` on their owning production file(s).
+  * Otherwise (docs, dependencies, or cross-cutting test/fixture-only changes),
+    skip on the PR and defer to the scheduled full sweep.
+"""
 
 import json
 import re
 import subprocess
 import sys
 from pathlib import Path
+
+BIN_ENTRYPOINT = "src/main.rs"
 
 TEST_ITEM = re.compile(
     r"#\s*\[\s*(?:(?:\w+\s*::\s*)*(?:test|rstest|test_case|case|parameterized)\b"
@@ -16,10 +31,6 @@ NON_CODE = re.compile(
     re.DOTALL,
 )
 COMMENT_DELIMITER = re.compile(r"/\*|\*/")
-DOC_FENCE = re.compile(
-    r"^[ \t]*(?P<fence>`{3,}|~{3,})([^\n]*)\n(.*?)^[ \t]*(?P=fence)[`~]*[ \t]*$",
-    re.MULTILINE | re.DOTALL,
-)
 
 
 def git(*args, input=None):
@@ -27,31 +38,40 @@ def git(*args, input=None):
 
 
 def source_parts(source):
-    """Mask non-code for item boundaries; retain documentation for doctests."""
-    parts = []
-    documentation = []
+    """Return (masked_code, code_without_comments).
+
+    `masked_code` blanks comments and string/char literals so item/attribute scans
+    ignore examples in comments and literals. `code_without_comments` blanks only
+    comments so literal changes in production code are still detected.
+    """
+    masked = []
+    no_comments = []
     position = 0
     while match := NON_CODE.search(source, position):
         start, end = match.span()
+        is_comment = False
         if match[0] == "/*":
+            is_comment = True
             depth = 1
             while depth and (delimiter := COMMENT_DELIMITER.search(source, end)):
                 depth += 1 if delimiter[0] == "/*" else -1
                 end = delimiter.end()
             if depth:
                 end = len(source)
+        elif match[0].startswith("//"):
+            is_comment = True
         elif match["hashes"] is not None:
             terminator = '"' + match["hashes"]
             closing = source.find(terminator, end)
             end = len(source) if closing < 0 else closing + len(terminator)
-        comment = source[start:end]
-        if comment.startswith(("///", "//!")) and not comment.startswith("////"):
-            documentation.append(comment[3:])
-        elif comment.startswith(("/**", "/*!")) and not comment.startswith("/***"):
-            documentation.append(re.sub(r"(?m)^\s*\* ?", "", comment[3:-2]))
-        parts.extend([source[position:start], re.sub(r"[^\n]", " ", source[start:end])])
+        segment = source[start:end]
+        blanked = re.sub(r"[^\n]", " ", segment)
+        masked.extend([source[position:start], blanked])
+        no_comments.extend([source[position:start], blanked if is_comment else segment])
         position = end
-    return "".join([*parts, source[position:]]), "\n".join(documentation)
+    masked.append(source[position:])
+    no_comments.append(source[position:])
+    return "".join(masked), "".join(no_comments)
 
 
 def item_end(code, start):
@@ -71,35 +91,36 @@ def item_end(code, start):
     return None
 
 
-def test_content(source):
-    code, documentation = source_parts(source)
-    items = []
+def split_source(source):
+    """Split a Rust file into normalized non-test production code and test item slices."""
+    masked, no_comments = source_parts(source)
+    test_items = []
+    spans = []
     end = 0
-    for marker in TEST_ITEM.finditer(code):
+    for marker in TEST_ITEM.finditer(masked):
         if marker.start() < end:
             continue
         start = marker.start()
-        attributes = re.search(r"(?:#\s*\[[^]]*\]\s*)+$", code[:start])
+        attributes = re.search(r"(?:#\s*\[[^]]*\]\s*)+$", masked[:start])
         if attributes:
             start = attributes.start()
-        boundary = item_end(code, marker.end())
+        boundary = item_end(masked, marker.end())
         end = boundary or len(source)
-        external = re.search(r"\bmod\s+\w+\s*;\s*$", code[start:end]) is not None
-        # Compare original slices: masking must not erase changed expected strings.
-        items.append((source[start:end], external or boundary is None))
-    doctests = []
-    for fence in DOC_FENCE.finditer(documentation):
-        flags = re.split(r"[\s,]+", fence[2].strip())
-        if all(
-            flag in {"", "rust", "no_run", "should_panic", "compile_fail", "ignore"}
-            or re.fullmatch(r"edition\d{4}|ignore-.+", flag)
-            for flag in flags
-        ):
-            doctests.append(fence[0])
-    return items, doctests
+        spans.append((start, end))
+        # Compare original slices so changed expected strings in tests are kept.
+        test_items.append(source[start:end])
+
+    prod_chunks = []
+    cursor = 0
+    for start, stop in spans:
+        prod_chunks.append(no_comments[cursor:start])
+        cursor = stop
+    prod_chunks.append(no_comments[cursor:])
+    prod_normalized = re.sub(r"\s+", " ", "".join(prod_chunks)).strip()
+    return prod_normalized, test_items
 
 
-def ambiguous_test_path(path):
+def is_test_only_path(path):
     parts = Path(path).parts
     return (
         any(
@@ -110,7 +131,7 @@ def ambiguous_test_path(path):
         )
         or parts[-1] in {"tests.rs", "test.rs", "test_support.rs"}
         or path.endswith(("_test.rs", "_tests.rs", ".snap", ".snap.new"))
-        or path == ".cargo/mutants.toml"
+        or path in {".cargo/mutants.toml", ".cargo/mutants-bin.toml"}
     )
 
 
@@ -127,7 +148,7 @@ def production_files_under(directory, files):
         for candidate in files
         if candidate.startswith(prefix)
         and candidate.endswith(".rs")
-        and not ambiguous_test_path(candidate)
+        and not is_test_only_path(candidate)
     )
 
 
@@ -138,10 +159,28 @@ def owned_source_files(path, files):
     parts = Path(path).parts
     if any(
         part in {"test_support", "fixtures", "testdata", "snapshots"}
-        or part.endswith(("_tests", "_test"))
         for part in parts[:-1]
     ) or parts[-1] == "test_support.rs":
         return None
+
+    # `src/.../<name>_tests/<topic>.rs` (e.g. `service_tests/local.rs`) owns `<name>/` or `<name>.rs`.
+    for index in range(1, len(parts) - 1):
+        part = parts[index]
+        for suffix in ("_tests", "_test"):
+            if not part.endswith(suffix):
+                continue
+            base = part[: -len(suffix)]
+            if not base:
+                return None
+            parent = "/".join(parts[:index])
+            candidate_dir = f"{parent}/{base}"
+            if f"{candidate_dir}/mod.rs" in files:
+                owned = production_files_under(candidate_dir, files)
+                return owned or None
+            direct = f"{parent}/{base}.rs"
+            if direct in files and not is_test_only_path(direct):
+                return [direct]
+            return None
 
     # `src/.../<dir>/tests/<topic>.rs` owns the production files in `src/.../<dir>/`.
     if "tests" in parts[1:-1]:
@@ -167,17 +206,13 @@ def owned_source_files(path, files):
         base = stem[: -len(suffix)]
         if not base:
             return None
-        # Direct sibling file (`auth_tests.rs` -> `auth.rs`, `process_tests.rs` -> `process.rs`).
-        # Include the parent `mod.rs` when present because sibling test modules
-        # often import `super::*` and exercise helpers declared in `mod.rs`.
         direct = f"{parent}/{base}.rs"
-        if direct in files and not ambiguous_test_path(direct):
+        if direct in files and not is_test_only_path(direct):
             owned = [direct]
             parent_mod = f"{parent}/mod.rs"
             if parent_mod in files:
                 owned.append(parent_mod)
             return owned
-        # Directory-backed module (`local_pool_tests.rs`, `local_pool_probe_tests.rs` -> `local_pool/`).
         prefix_parts = base.split("_")
         for count in range(len(prefix_parts), 0, -1):
             candidate_dir = f"{parent}/{'_'.join(prefix_parts[:count])}"
@@ -189,45 +224,82 @@ def owned_source_files(path, files):
     return None
 
 
+def make_result(mode, *, base="", head="", run_lib=False, run_bin=False, lib_args=None, bin_args=None):
+    return {
+        "run": mode != "none",
+        "mode": mode,
+        "base": base,
+        "head": head,
+        "run_lib": run_lib,
+        "run_bin": run_bin,
+        "lib_args": lib_args or [],
+        "bin_args": bin_args or [],
+    }
+
+
 def changed_scope(base, head):
     changes = git("diff", "--name-status", "--no-renames", "-z", base, head).split(
         "\0"
     )[:-1]
     head_files = None
-    selected = []
+    prod_lib_changed = False
+    prod_bin_changed = False
+    owned_from_tests = []
+
     for status, path in zip(changes[::2], changes[1::2], strict=True):
-        if ambiguous_test_path(path):
-            if status == "D":
-                return "full", []
+        if is_test_only_path(path):
             if head_files is None:
                 head_files = tree_paths(head)
             owned = owned_source_files(path, head_files)
-            if not owned:
-                return "full", []
-            selected.extend(owned)
+            if owned:
+                owned_from_tests.extend(owned)
             continue
-        if not path.endswith(".rs"):
+
+        if not path.startswith("src/") or not path.endswith(".rs"):
             continue
+
         before = "" if status == "A" else git("show", f"{base}:{path}")
         after = "" if status == "D" else git("show", f"{head}:{path}")
-        old_items, old_docs = test_content(before)
-        new_items, new_docs = test_content(after)
-        if old_docs != new_docs:
-            return "full", []
-        if old_items != new_items:
-            if status == "D":
-                return "full", []
-            old_external = [text for text, ext in old_items if ext]
-            new_external = [text for text, ext in new_items if ext]
-            if old_external != new_external:
-                return "full", []
-            selected.append(path)
-    if not selected:
-        return "none", []
-    arguments = []
-    for path in sorted(set(selected)):
-        arguments.extend(["--file", path])
-    return "files", arguments
+        old_prod, old_tests = split_source(before)
+        new_prod, new_tests = split_source(after)
+
+        if status != "D" and old_prod != new_prod:
+            if path == BIN_ENTRYPOINT:
+                prod_bin_changed = True
+            else:
+                prod_lib_changed = True
+        elif old_tests != new_tests and status != "D":
+            owned_from_tests.append(path)
+
+    lib_args = []
+    bin_args = []
+    for path in sorted(set(owned_from_tests)):
+        if path == BIN_ENTRYPOINT:
+            bin_args.extend(["--file", path])
+        else:
+            lib_args.extend(["--file", path])
+
+    if prod_lib_changed or prod_bin_changed:
+        return make_result(
+            "diff",
+            base=base,
+            head=head,
+            run_lib=prod_lib_changed,
+            run_bin=prod_bin_changed,
+            lib_args=lib_args,
+            bin_args=bin_args,
+        )
+
+    if lib_args or bin_args:
+        return make_result(
+            "files",
+            run_lib=bool(lib_args),
+            run_bin=bool(bin_args),
+            lib_args=lib_args,
+            bin_args=bin_args,
+        )
+
+    return make_result("none")
 
 
 def revision(value):
@@ -238,24 +310,24 @@ def revision(value):
 
 def scope(event_name, event):
     if event_name in {"schedule", "workflow_dispatch"}:
-        return "full", []
+        return make_result("full", run_lib=True, run_bin=True)
     if event_name == "push":
-        if event.get("deleted"):
-            return "none", []
-        base, head = revision(event["before"]), revision(event["after"])
-        if not base.strip("0"):
-            base = git("hash-object", "-t", "tree", "--stdin", input="").strip()
-    elif event_name == "pull_request":
+        return make_result("none")
+    if event_name == "pull_request":
         request = event["pull_request"]
         head = revision(request["head"]["sha"])
         base = git("merge-base", revision(request["base"]["sha"]), head).strip()
-    else:
-        raise ValueError(f"unsupported event: {event_name}")
-    return changed_scope(base, head)
+        return changed_scope(base, head)
+    raise ValueError(f"unsupported event: {event_name}")
 
 
 if __name__ == "__main__":
-    mode, arguments = scope(sys.argv[1], json.loads(Path(sys.argv[2]).read_text()))
-    print(f"run={str(mode != 'none').lower()}")
-    print(f"mode={mode}")
-    print(f"arguments={json.dumps(arguments)}")
+    result = scope(sys.argv[1], json.loads(Path(sys.argv[2]).read_text()))
+    print(f"run={str(result['run']).lower()}")
+    print(f"mode={result['mode']}")
+    print(f"base={result['base']}")
+    print(f"head={result['head']}")
+    print(f"run_lib={str(result['run_lib']).lower()}")
+    print(f"run_bin={str(result['run_bin']).lower()}")
+    print(f"lib_args={json.dumps(result['lib_args'])}")
+    print(f"bin_args={json.dumps(result['bin_args'])}")

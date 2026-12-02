@@ -75,8 +75,10 @@ ci: check test
 
 # Mutation-test the whole tree (on homelab-1, or locally when it is unreachable)
 mutants:
-    @echo "Running full mutation sweep..."
+    @echo "Running full mutation sweep (library)..."
     ./scripts/mutants-remote.sh
+    @echo "Running full mutation sweep (binary entrypoint)..."
+    ./scripts/mutants-remote.sh --config .cargo/mutants-bin.toml
 
 # Mutation-test only the staged Rust changes
 mutants-staged:

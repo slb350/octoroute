@@ -352,7 +352,7 @@ class RunScriptTests(unittest.TestCase):
             for flag, value in itertools.pairwise(arguments)
             if flag == "--minimum-test-timeout"
         ]
-        self.assertEqual(timeouts, ["30"])
+        self.assertEqual(timeouts, ["15"])
 
     def test_a_symlinked_run_directory_is_not_followed(self):
         outside = self.root / "outside"
@@ -548,6 +548,36 @@ class StagedGateTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("the index changed during the run", result.stderr)
+
+    def test_staged_bin_only_and_mixed_commits_route_to_split_configs(self):
+        main_rs = self.root / "src/main.rs"
+        main_rs.parent.mkdir(parents=True, exist_ok=True)
+        main_rs.write_text("fn main() {}\n")
+        self.git("add", "--", "src/main.rs")
+
+        result = self.run_script("scripts/mutants-staged.sh")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        diff = "target/mutants/staged.diff"
+        self.assertEqual(
+            self.events(),
+            [
+                f"remote:--config .cargo/mutants-bin.toml --in-diff {diff} extra:{diff} inherited:0 refused:1 source:fn source() {{}} untracked:"
+            ],
+        )
+
+        # Now stage both library and binary changes: lib runs first, then bin.
+        (self.root / "events").unlink()
+        (self.root / "source.rs").write_text("fn staged() {}\n")
+        self.git("add", "--", "source.rs")
+        result = self.run_script("scripts/mutants-staged.sh")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            self.events(),
+            [
+                f"remote:--in-diff {diff} extra:{diff} inherited:0 refused:1 source:fn staged() {{}} untracked:",
+                f"remote:--config .cargo/mutants-bin.toml --in-diff {diff} extra:{diff} inherited:0 refused:1 source:fn staged() {{}} untracked:",
+            ],
+        )
 
     def test_hook_refuses_formatting_failure_without_rewriting_or_staging(self):
         before = self.git("write-tree")

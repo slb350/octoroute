@@ -81,7 +81,7 @@ fi
 # on the laptop the hook runs on; see scripts/mutants-remote.sh.
 #
 # 6<&- 9<&-: the checkout and host locks stay with this script. A test fixture that outlives its mutant must not inherit either and block the next run.
-cargo mutants -j "${MUTANTS_JOBS:-4}" --no-shuffle --minimum-test-timeout 30 \
+cargo mutants -j "${MUTANTS_JOBS:-4}" --no-shuffle --minimum-test-timeout 15 \
   --cap-lints true --output "$OUT_DIR" "$@" 6<&- 9<&- && status=0 || status=$?
 
 MISSED="$OUT_DIR/mutants.out/missed.txt"

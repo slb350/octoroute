@@ -15,19 +15,26 @@ cargo test --locked --all-targets --all-features
 cargo test --locked --doc --all-features
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --all-features --no-deps
 cargo audit --deny warnings
-./scripts/mutants-run.sh
+just mutants
 ```
 
 The repository has no `benches/` directory and no `[[bench]]` target, so there
-is no benchmark step. Ordinary CI starts mutation work only for added, modified,
-deleted, or renamed tests. Inline tests rerun every mutant in their owning
-source files; integration tests, fixtures, snapshots, and ambiguous mappings
-fall back to the complete sweep. Production-only revisions stop after the fast
-policy preflight. Manual dispatch and the monthly run on the fifth day always
-sweep the tree. A failed run retains only its bounded mutation repair evidence;
-the following day's Jobsy `octoroute-mutation-repair` job fixes
-survivors through a draft pull request, which Jobsy's daily review job merges only after every check passes.
-`just mutants` remains the explicit full sweep. Like the hook, it runs on homelab-1 as the `octoroute-mutants` role and falls back to a local run with a warning when homelab-1 is unreachable. CI sweeps run on that role's runner and never for pull requests from forks.
+is no benchmark step. Ordinary CI runs diff-scoped mutation testing
+(`--in-diff`) on pull requests that change production code under `src/`, split
+between library targets (`.cargo/mutants.toml`, `--lib --test gateway`) and the
+binary entrypoint (`.cargo/mutants-bin.toml`, `--bins --test main_process`).
+Unit-test-only pull requests run `--file` on their owning production file(s);
+pushes to `main` and docs/dependency/cross-cutting-test-only PRs skip mutation
+testing instead of escalating to a full sweep. Manual dispatch and the monthly
+run on the fifth day always sweep both the library and binary targets. A failed
+run retains only its merged, bounded mutation repair evidence; the following
+day's Jobsy `octoroute-mutation-repair` job fixes survivors through a draft
+pull request, which Jobsy's daily review job merges only after every check
+passes.
+`just mutants` remains the explicit full sweep (running library then binary
+passes). Like the hook, it runs on homelab-1 as the `octoroute-mutants` role
+and falls back to a local run with a warning when homelab-1 is unreachable. CI
+sweeps run on that role's runner and never for pull requests from forks.
 
 `just check` runs clippy, formatting, and the mutation workflow tests. `just test` runs the tests,
 `just mutants` the mutation sweep, and `just validate` all of them. The focused

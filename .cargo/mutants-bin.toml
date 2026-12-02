@@ -1,0 +1,8 @@
+# cargo-mutants configuration for Octoroute's binary entrypoint (`src/main.rs`).
+#
+# Kept separate from `.cargo/mutants.toml` so library mutants do not compile
+# and link the executable binary and `tests/main_process.rs` on every mutation.
+test_tool = "nextest"
+profile = "mutants"
+examine_globs = ["src/main.rs"]
+additional_cargo_args = ["--bins", "--test", "main_process"]

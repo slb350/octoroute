@@ -128,17 +128,24 @@ jobs:
       - name: Audit locked dependencies
         run: cargo audit --deny warnings
 
-  # Ordinary CI admits mutation work only for added, modified, deleted, or renamed
-  # tests. Inline tests scope to every mutant in their owning source file; ambiguous
-  # integration tests and fixtures conservatively expand to the full sweep. Monthly
-  # and manual runs are always full. Production-only revisions start no sweep.
+  # Ordinary PR CI runs diff-scoped mutation testing on changed production lines
+  # (or owning-file scoping for unit-test-only PRs), split between library targets
+  # and `src/main.rs`, and never auto-escalates to a full sweep. Pushes to main
+  # skip mutation testing (PRs already gate changes). Monthly and manual runs
+  # always execute the full library + binary sweep.
   mutation-policy:
     name: Mutation policy
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       run: ${{ steps.test-policy.outputs.run }}
-      arguments: ${{ steps.test-policy.outputs.arguments }}
+      mode: ${{ steps.test-policy.outputs.mode }}
+      base: ${{ steps.test-policy.outputs.base }}
+      head: ${{ steps.test-policy.outputs.head }}
+      run_lib: ${{ steps.test-policy.outputs.run_lib }}
+      run_bin: ${{ steps.test-policy.outputs.run_bin }}
+      lib_args: ${{ steps.test-policy.outputs.lib_args }}
+      bin_args: ${{ steps.test-policy.outputs.bin_args }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -148,7 +155,7 @@ jobs:
         if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
         run: python3 -B -m unittest discover -s scripts -p 'test_mutants_*.py'
 
-      - name: Classify mutation scope from test changes
+      - name: Classify mutation scope
         id: test-policy
         run: python3 scripts/mutants_scope.py "$GITHUB_EVENT_NAME" "$GITHUB_EVENT_PATH" >> "$GITHUB_OUTPUT"
 
@@ -162,10 +169,12 @@ jobs:
     timeout-minutes: 240
     steps:
       # cargo-mutants builds every mutant in its own scratch copy of the tree, which excludes
-      # target/, so an ordinary clean checkout loses nothing.
+      # target/, so an ordinary clean checkout loses nothing. Full history is fetched only
+      # when diff-scoped PR mutation needs merge-base..head.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: ${{ needs.mutation-policy.outputs.mode == 'diff' && 0 || 1 }}
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master 2026-10-09
@@ -180,35 +189,14 @@ jobs:
       - name: Run mutation sweep
         shell: bash
         env:
-          MUTATION_ARGUMENTS: ${{ needs.mutation-policy.outputs.arguments }}
-        run: |
-          set -euo pipefail
-          # dtolnay/rust-toolchain injects CARGO_INCREMENTAL=0, which disables
-          # [profile.mutants] incremental compilation (~15-34s vs ~4s per mutant),
-          # while CARGO_INCREMENTAL=1 makes sccache abort. Unsetting it lets Cargo
-          # keep incremental builds for the workspace crate while sccache caches
-          # external dependencies, matching mutants-remote.sh.
-          unset CARGO_INCREMENTAL
-          set +e
-          python3 - <<'PYTHON'
-          import json
-          import os
-          script = "./scripts/mutants-run.sh"
-          os.execv(script, [script, *json.loads(os.environ["MUTATION_ARGUMENTS"])])
-          PYTHON
-          status=$?
-          set -e
-          missed=target/mutants/mutants.out/missed.txt
-          if [[ "$status" -eq 2 && -s "$missed" ]]; then
-            report_dir="$RUNNER_TEMP/mutation-repair"
-            mkdir -p "$report_dir"
-            for report in missed.txt timeout.txt outcomes.json; do
-              source_report="target/mutants/mutants.out/$report"
-              [[ -f "$source_report" && ! -L "$source_report" ]] || continue
-              cp -- "$source_report" "$report_dir/$report"
-            done
-          fi
-          exit "$status"
+          MUTATION_MODE: ${{ needs.mutation-policy.outputs.mode }}
+          MUTATION_BASE: ${{ needs.mutation-policy.outputs.base }}
+          MUTATION_HEAD: ${{ needs.mutation-policy.outputs.head }}
+          MUTATION_RUN_LIB: ${{ needs.mutation-policy.outputs.run_lib }}
+          MUTATION_RUN_BIN: ${{ needs.mutation-policy.outputs.run_bin }}
+          MUTATION_LIB_ARGS: ${{ needs.mutation-policy.outputs.lib_args }}
+          MUTATION_BIN_ARGS: ${{ needs.mutation-policy.outputs.bin_args }}
+        run: python3 scripts/mutants_ci.py
 
       - name: Retain mutation repair evidence
         if: failure()

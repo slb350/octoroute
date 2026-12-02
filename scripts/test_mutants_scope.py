@@ -54,123 +54,139 @@ class MutationScopeTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         outputs = dict(line.split("=", 1) for line in result.stdout.splitlines())
-        self.assertEqual(set(outputs), {"run", "mode", "arguments"})
+        self.assertEqual(
+            set(outputs),
+            {"run", "mode", "base", "head", "run_lib", "run_bin", "lib_args", "bin_args"},
+        )
         mode = outputs["mode"]
-        self.assertIn(mode, ["none", "files", "full"])
+        self.assertIn(mode, ["none", "diff", "files", "full"])
         self.assertEqual(outputs["run"], str(mode != "none").lower())
-        arguments = json.loads(outputs["arguments"])
-        self.assertIsInstance(arguments, list)
-        return mode, arguments
+        return {
+            "run": outputs["run"] == "true",
+            "mode": mode,
+            "base": outputs["base"],
+            "head": outputs["head"],
+            "run_lib": outputs["run_lib"] == "true",
+            "run_bin": outputs["run_bin"] == "true",
+            "lib_args": json.loads(outputs["lib_args"]),
+            "bin_args": json.loads(outputs["bin_args"]),
+        }
 
-    def push(self, before, after, **extra):
-        return self.scope("push", {"before": before, "after": after, **extra})
+    def pr(self, base, head):
+        return self.scope(
+            "pull_request",
+            {"pull_request": {"base": {"sha": base}, "head": {"sha": head}}},
+        )
 
-    def test_added_items_distinguish_tests_from_comment_and_literal_examples(self):
-        cases = [
-            ("fn production() {}\n", "none"),
-            ("#[test]\nfn example() {}\n", "files"),
-            (
-                '#[tokio::test(flavor = "current_thread")]\nasync fn example() {}\n',
-                "files",
-            ),
-            (
-                '#[\n tokio::test(\n flavor = "current_thread"\n )\n]\nasync fn example() {}\n',
-                "files",
-            ),
-            ("// #[test]\nfn example() {}\n", "none"),
-            ("/* outer /* #[test] */ comment */\nfn example() {}\n", "none"),
-            ('const EXAMPLE: &str = "#[test]\\nfn example() {}";\n', "none"),
-            ('const EXAMPLE: &str = r##"#[test]\nfn example() {}"##;\n', "none"),
-            ('const EXAMPLE: &[u8] = br#"#[test]"#;\n', "none"),
-            ('const EXAMPLE: &str = "\\"#[test]\\"";\n', "none"),
-            ("/// ```no_run\n/// assert!(true);\n/// ```\nfn item() {}\n", "full"),
-            ("/// ```text\n/// #[test]\n/// ```\nfn item() {}\n", "none"),
-        ]
-        for index, (source, mode) in enumerate(cases):
-            with self.subTest(source=source):
-                path = f"src/example_{index}.rs"
-                before = self.git("rev-parse", "HEAD")
-                after = self.commit(path, source)
-                self.assertEqual(
-                    self.push(before, after),
-                    (mode, ["--file", path] if mode == "files" else []),
-                )
-
-    def test_changed_test_items_preserve_owning_file_and_original_literal_content(self):
-        cases = [
-            (
-                "#[cfg(test)]\nmod tests {\n #[test]\n fn example() { assert_eq!(answer(), VALUE); }\n}\n",
-                "files",
-            ),
-            (
-                "#[\n cfg( test )\n]\nfn helper(\n input: u8,\n) -> u8 {\n VALUE\n}\n",
-                "files",
-            ),
-            (
-                '#[test]\nfn example(\n) { assert_eq!(answer(), "VALUE"); let braces = r##"/* } */"##; }\n',
-                "files",
-            ),
-            (
-                "proptest! { #[test] fn example(value in 0..VALUE) { assert!(value >= 0); } }\n",
-                "files",
-            ),
-            (
-                "pub fn answer() -> u8 { VALUE }\n#[cfg(test)]\nmod tests { #[test] fn example() { assert!(true); } }\n",
-                "none",
-            ),
-            (
-                "#[cfg(test)]\nmod tests { #[test] fn example() { assert!(true); } }\npub fn answer() -> u8 { VALUE }\n",
-                "none",
-            ),
-            (
-                "pub fn answer() -> u8 {\n #[cfg(test)]\n let delay = 1;\n consume(delay);\n VALUE\n}\n",
-                "none",
-            ),
-            ('#[path = "VALUE.rs"]\n#[cfg(test)]\nmod service_tests;\n', "full"),
-            (
-                "/// ```no_run\n/// let expected = VALUE;\n/// ```\npub fn answer() {}\n",
-                "full",
-            ),
-            (
-                "/**\n```rust\nassert_eq!(answer(), VALUE);\n```\n*/\npub fn answer() {}\n",
-                "full",
-            ),
-            ("/// Documentation VALUE.\npub fn answer() {}\n", "none"),
-            ("/// ```text\n/// VALUE\n/// ```\npub fn answer() {}\n", "none"),
-        ]
-        for index, (template, mode) in enumerate(cases):
-            with self.subTest(template=template):
-                self.assertIn("VALUE", template)
-                path = f"src/changed_{index}.rs"
-                before = self.commit(path, template.replace("VALUE", "41"))
-                after = self.commit(path, template.replace("VALUE", "42"))
-                self.assertEqual(
-                    self.push(before, after),
-                    (mode, ["--file", path] if mode == "files" else []),
-                )
-
-    def test_ambiguous_test_files_and_fixtures_always_select_full_scope(self):
-        for path in [
-            "tests/api.rs",
-            "src/body_map_tests.rs",
-            "src/body_map_test.rs",
-            "src/tests.rs",
-            "src/test.rs",
-            "src/service_tests/mod.rs",
-            "src/service_tests/local.rs",
-            "src/test_support/doubles.rs",
-            "src/test_support.rs",
-            "fixtures/request.json",
-            "testdata/input.txt",
-            "snapshots/answer.snap",
-            ".cargo/mutants.toml",
+    def test_push_events_always_skip_mutation_testing(self):
+        before = self.git("rev-parse", "HEAD")
+        after = self.commit("src/lib.rs", "pub fn answer() -> u8 { 42 }\n")
+        for payload in [
+            {"before": before, "after": after},
+            {"before": ZERO, "after": after},
+            {"before": after, "after": ZERO, "deleted": True},
         ]:
-            with self.subTest(path=path):
-                before = self.commit(path, "before\n")
-                after = self.commit(path, "after\n")
-                self.assertEqual(self.push(before, after), ("full", []))
+            result = self.scope("push", payload)
+            self.assertEqual(result["mode"], "none")
+            self.assertFalse(result["run"])
+            self.assertFalse(result["run_lib"])
+            self.assertFalse(result["run_bin"])
 
-    def test_owned_unit_test_siblings_scope_to_their_production_files(self):
+    def test_explicit_sweeps_run_full_lib_and_bin(self):
+        for event in ["workflow_dispatch", "schedule"]:
+            with self.subTest(event=event):
+                result = self.scope(event, {})
+                self.assertEqual(result["mode"], "full")
+                self.assertTrue(result["run"])
+                self.assertTrue(result["run_lib"])
+                self.assertTrue(result["run_bin"])
+                self.assertEqual(result["lib_args"], [])
+                self.assertEqual(result["bin_args"], [])
+
+    def test_pr_production_changes_select_diff_and_split_lib_vs_bin(self):
+        # Library production code -> lib diff only.
+        before = self.git("rev-parse", "HEAD")
+        head = self.commit("src/lib.rs", "pub fn answer() -> u8 { 42 }\n")
+        result = self.pr(before, head)
+        self.assertEqual(result["mode"], "diff")
+        self.assertEqual(result["base"], before)
+        self.assertEqual(result["head"], head)
+        self.assertTrue(result["run_lib"])
+        self.assertFalse(result["run_bin"])
+
+        # Changing a production string literal still triggers diff.
+        before = self.commit("src/msg.rs", 'pub const MSG: &str = "alpha";\n')
+        head = self.commit("src/msg.rs", 'pub const MSG: &str = "beta";\n')
+        result = self.pr(before, head)
+        self.assertEqual(result["mode"], "diff")
+        self.assertTrue(result["run_lib"])
+        self.assertFalse(result["run_bin"])
+
+        # Binary entrypoint (`src/main.rs`) only -> bin diff only.
+        before = self.git("rev-parse", "HEAD")
+        head = self.commit("src/main.rs", "fn main() { println!(\"hi\"); }\n")
+        result = self.pr(before, head)
+        self.assertEqual(result["mode"], "diff")
+        self.assertFalse(result["run_lib"])
+        self.assertTrue(result["run_bin"])
+
+        # Both lib and bin changed -> both passes enabled in diff mode.
+        before = self.git("rev-parse", "HEAD")
+        self.commit("src/lib.rs", "pub fn answer() -> u8 { 43 }\n")
+        head = self.commit("src/main.rs", "fn main() { println!(\"bye\"); }\n")
+        result = self.pr(before, head)
+        self.assertEqual(result["mode"], "diff")
+        self.assertTrue(result["run_lib"])
+        self.assertTrue(result["run_bin"])
+
+    def test_pr_comment_doc_and_whitespace_only_changes_skip(self):
+        before = self.commit("src/example.rs", "/// Old doc.\npub fn answer() -> u8 { 42 }\n")
+        for updated in [
+            "/// Updated doc.\npub fn answer() -> u8 { 42 }\n",
+            "/* block /* nested */ comment */\n/// Updated doc.\npub fn answer() -> u8 { 42 }\n",
+            "/// Old doc.\npub fn answer() -> u8 {\n    42\n}\n",
+        ]:
+            with self.subTest(updated=updated):
+                head = self.commit("src/example.rs", updated)
+                result = self.pr(before, head)
+                self.assertEqual(result["mode"], "none")
+                self.assertFalse(result["run"])
+                before = head
+
+    def test_pr_inline_test_only_changes_scope_to_owning_file(self):
+        template = (
+            "pub fn answer() -> u8 { 42 }\n"
+            "#[cfg(test)]\n"
+            "mod tests {\n"
+            '    #[test]\n'
+            '    fn example() { assert_eq!(answer(), VALUE); let s = r##"/* } */"##; }\n'
+            "}\n"
+        )
+        before = self.commit("src/example.rs", template.replace("VALUE", "41"))
+        head = self.commit("src/example.rs", template.replace("VALUE", "42"))
+        result = self.pr(before, head)
+        self.assertEqual(result["mode"], "files")
+        self.assertTrue(result["run_lib"])
+        self.assertFalse(result["run_bin"])
+        self.assertEqual(result["lib_args"], ["--file", "src/example.rs"])
+        self.assertEqual(result["bin_args"], [])
+
+        # Inline test change inside `src/main.rs` routes to bin_args only.
+        main_template = (
+            "fn main() {}\n"
+            "#[cfg(test)]\n"
+            "mod tests { #[test] fn ok() { assert_eq!(1, VALUE); } }\n"
+        )
+        before = self.commit("src/main.rs", main_template.replace("VALUE", "1"))
+        head = self.commit("src/main.rs", main_template.replace("VALUE", "2"))
+        result = self.pr(before, head)
+        self.assertEqual(result["mode"], "files")
+        self.assertFalse(result["run_lib"])
+        self.assertTrue(result["run_bin"])
+        self.assertEqual(result["lib_args"], [])
+        self.assertEqual(result["bin_args"], ["--file", "src/main.rs"])
+
+    def test_pr_owned_unit_test_siblings_and_service_tests_scope_to_production_files(self):
         self.commit("src/gateway/mod.rs", "pub mod auth;\n")
         self.commit("src/gateway/auth.rs", "pub fn check() -> bool { true }\n")
         self.commit("src/gateway/auth_tests.rs", "#[test]\nfn a() {}\n")
@@ -180,11 +196,10 @@ class MutationScopeTests(unittest.TestCase):
         self.commit("src/gateway/fabric/anthropic/mod.rs", "mod request;\n")
         self.commit("src/gateway/fabric/anthropic/request.rs", "pub fn build() {}\n")
         self.commit("src/gateway/fabric/anthropic/tests/fields.rs", "#[test]\nfn c() {}\n")
-        self.commit(
-            "src/gateway/fabric/service/mod.rs",
-            "#[cfg(test)]\nmod mutation_tests;\n#[cfg(test)]\nmod inline { #[test] fn ok() { assert_eq!(1, 1); } }\n",
-        )
+        self.commit("src/gateway/fabric/service/mod.rs", "mod routing;\n")
+        self.commit("src/gateway/fabric/service/routing.rs", "pub fn route() {}\n")
         self.commit("src/gateway/fabric/service/mutation_tests.rs", "#[test]\nfn d() {}\n")
+        self.commit("src/gateway/fabric/service_tests/local.rs", "#[test]\nfn e() {}\n")
 
         cases = [
             (
@@ -211,104 +226,87 @@ class MutationScopeTests(unittest.TestCase):
             ),
             (
                 "src/gateway/fabric/service/mutation_tests.rs",
-                ["--file", "src/gateway/fabric/service/mod.rs"],
+                [
+                    "--file",
+                    "src/gateway/fabric/service/mod.rs",
+                    "--file",
+                    "src/gateway/fabric/service/routing.rs",
+                ],
+            ),
+            (
+                "src/gateway/fabric/service_tests/local.rs",
+                [
+                    "--file",
+                    "src/gateway/fabric/service/mod.rs",
+                    "--file",
+                    "src/gateway/fabric/service/routing.rs",
+                ],
             ),
         ]
         for path, expected in cases:
             with self.subTest(path=path):
                 before = self.git("rev-parse", "HEAD")
-                after = self.commit(path, "#[test]\nfn updated() {}\n")
-                self.assertEqual(self.push(before, after), ("files", expected))
+                head = self.commit(path, "#[test]\nfn updated() {}\n")
+                result = self.pr(before, head)
+                self.assertEqual(result["mode"], "files")
+                self.assertTrue(result["run_lib"])
+                self.assertFalse(result["run_bin"])
+                self.assertEqual(result["lib_args"], expected)
 
-        # Editing an inline test in a file that also declares an untouched
-        # external test module stays scoped to that owning file.
-        before = self.git("rev-parse", "HEAD")
-        after = self.commit(
-            "src/gateway/fabric/service/mod.rs",
-            "#[cfg(test)]\nmod mutation_tests;\n#[cfg(test)]\nmod inline { #[test] fn ok() { assert_eq!(2, 2); } }\n",
-        )
+    def test_pr_diff_preserves_owning_file_fallback_for_test_repairs(self):
+        # Mirrors a mutation-repair PR that widens visibility in a prod file and
+        # fixes the sibling test module: mode is diff, with lib_args available as
+        # fallback if the signature-only diff has zero mutants.
+        self.commit("src/gateway/fabric/service/mod.rs", "mod routing;\n")
+        self.commit("src/gateway/fabric/service/routing.rs", "fn dispatch() {}\n")
+        before = self.commit("src/gateway/fabric/service/routing_tests.rs", "#[test]\nfn a() {}\n")
+        self.commit("src/gateway/fabric/service/routing.rs", "pub(super) fn dispatch() {}\n")
+        head = self.commit("src/gateway/fabric/service/routing_tests.rs", "#[test]\nfn b() {}\n")
+        result = self.pr(before, head)
+        self.assertEqual(result["mode"], "diff")
+        self.assertTrue(result["run_lib"])
+        self.assertFalse(result["run_bin"])
         self.assertEqual(
-            self.push(before, after),
-            ("files", ["--file", "src/gateway/fabric/service/mod.rs"]),
+            result["lib_args"],
+            [
+                "--file",
+                "src/gateway/fabric/service/mod.rs",
+                "--file",
+                "src/gateway/fabric/service/routing.rs",
+            ],
         )
 
-    def test_removed_and_reordered_test_items_and_files_still_qualify(self):
-        production = "pub fn answer() -> u8 { 42 }\n"
-        source = production + "#[test]\nfn example() { assert!(true); }\n"
-        before = self.commit("src/example.rs", source)
-        after = self.commit("src/example.rs", production)
-        self.assertEqual(
-            self.push(before, after), ("files", ["--file", "src/example.rs"])
-        )
-        for path in ["src/example.rs", "tests/api.rs"]:
-            with self.subTest(path=path):
-                before = self.commit(path, source)
-                (self.root / path).rename(self.root / "deleted-example.rs")
-                self.stage(path)
-                self.git("commit", "-qm", "delete test")
-                self.assertEqual(
-                    self.push(before, self.git("rev-parse", "HEAD")), ("full", [])
-                )
-        first = "#[cfg(test)]\nmod first;\n"
-        second = "#[cfg(test)]\nmod second;\n"
-        before = self.commit("src/modules.rs", first + second)
-        after = self.commit("src/modules.rs", second + first)
-        self.assertEqual(self.push(before, after), ("full", []))
-
-    def test_moves_and_multiple_files_keep_complete_scope_and_literal_paths(self):
-        source = "#[test]\nfn original() { assert_eq!(1 + 1, 2); }\n"
-        current = "src/original.rs"
-        self.commit(current, source)
-        for destination, mode in [
-            ("src/moved test.rs", "full"),
-            ("src/archived.txt", "full"),
-            ("src/restored.rs", "files"),
+    def test_pr_cross_cutting_tests_and_fixtures_never_escalate_to_full(self):
+        for path in [
+            "tests/gateway.rs",
+            "tests/gateway_suite/v4_routing.rs",
+            "src/gateway/fabric/test_support.rs",
+            "fixtures/request.json",
+            ".cargo/mutants.toml",
+            ".cargo/mutants-bin.toml",
+            "docs/development.md",
         ]:
-            with self.subTest(destination=destination):
-                before = self.git("rev-parse", "HEAD")
-                (self.root / current).rename(self.root / destination)
-                self.stage(current)
-                after = self.commit(destination, source)
-                self.assertEqual(
-                    self.push(before, after),
-                    (mode, ["--file", destination] if mode == "files" else []),
-                )
-                current = destination
-        before = self.git("rev-parse", "HEAD")
-        self.commit("src/one file.rs", source)
-        after = self.commit("src/two.rs", source)
-        self.assertEqual(
-            self.push(before, after),
-            ("files", ["--file", "src/one file.rs", "--file", "src/two.rs"]),
-        )
+            with self.subTest(path=path):
+                before = self.commit(path, "before\n")
+                head = self.commit(path, "after\n")
+                result = self.pr(before, head)
+                self.assertEqual(result["mode"], "none")
+                self.assertFalse(result["run"])
 
-    def test_complete_push_and_initial_push_inspect_more_than_the_tip_commit(self):
-        self.commit("src/example.rs", "#[test]\nfn example() {}\n")
-        head = self.commit("README.md", "tip only changes docs\n")
-        expected = ("files", ["--file", "src/example.rs"])
-        self.assertEqual(self.push(self.base, head), expected)
-        self.assertEqual(self.push(ZERO, head), expected)
-        self.assertEqual(self.push(head, ZERO, deleted=True), ("none", []))
-
-    def test_pull_request_uses_merge_base_and_checks_the_whole_branch(self):
+    def test_pull_request_uses_merge_base_and_ignores_unrelated_main_commits(self):
         self.git("checkout", "-qb", "feature")
-        head = self.commit("src/feature.rs", "fn feature() {}\n")
+        head = self.commit("README.md", "feature docs\n")
         self.git("checkout", "-q", "main")
-        base = self.commit("src/base.rs", "#[test]\nfn base_only() {}\n")
-        payload = {"pull_request": {"base": {"sha": base}, "head": {"sha": head}}}
-        self.assertEqual(self.scope("pull_request", payload), ("none", []))
-        self.git("checkout", "-q", "feature")
-        self.commit("src/feature.rs", "#[test]\nfn feature() {}\n")
-        head = self.commit("README.md", "tip docs\n")
-        payload["pull_request"]["head"]["sha"] = head
-        self.assertEqual(
-            self.scope("pull_request", payload), ("files", ["--file", "src/feature.rs"])
-        )
+        base = self.commit("src/main_only.rs", "pub fn on_main() -> u8 { 1 }\n")
+        self.assertEqual(self.pr(base, head)["mode"], "none")
 
-    def test_explicit_sweeps_do_not_require_a_diff(self):
-        for event in ["workflow_dispatch", "schedule"]:
-            with self.subTest(event=event):
-                self.assertEqual(self.scope(event, {}), ("full", []))
+        self.git("checkout", "-q", "feature")
+        self.commit("src/feature.rs", "pub fn feature() -> u8 { 2 }\n")
+        head = self.commit("README.md", "tip docs\n")
+        result = self.pr(base, head)
+        self.assertEqual(result["mode"], "diff")
+        self.assertTrue(result["run_lib"])
+        self.assertFalse(result["run_bin"])
 
     def test_fixtures_leave_the_repository_a_hook_runs_them_in_alone(self):
         """A hook runs these tests with what git exports to it: the committing repository's GIT_DIR and GIT_INDEX_FILE, and any -c configuration. The fixtures must still act only on their own repositories."""
@@ -324,7 +322,7 @@ class MutationScopeTests(unittest.TestCase):
                 "-B",
                 "-m",
                 "unittest",
-                "test_mutants_scope.MutationScopeTests.test_complete_push_and_initial_push_inspect_more_than_the_tip_commit",
+                "test_mutants_scope.MutationScopeTests.test_pull_request_uses_merge_base_and_ignores_unrelated_main_commits",
             ],
             cwd=SCRIPT.parent,
             env={

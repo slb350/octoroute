@@ -44,8 +44,27 @@ git diff "$BASE" "$TREE" -- '*.rs' > "$DIFF"
 # so it is named here as a file the run needs. The alternative was for the
 # transport layer to scan the arguments for `--in-diff`, which is cargo-mutants
 # grammar it has no business knowing.
-MUTANTS_SOURCE_DIR="$SNAPSHOT" MUTANTS_EXTRA_FILES="$DIFF" \
-  ./scripts/mutants-remote.sh --in-diff "$DIFF" && status=0 || status=$?
+#
+# Library and binary entrypoint (`src/main.rs`) targets use separate configs so
+# library diffs skip compiling and linking `--bins` and `tests/main_process.rs`.
+has_lib=0
+if ! git diff --cached --quiet -- '*.rs' ':!src/main.rs'; then
+  has_lib=1
+fi
+has_bin=0
+if ! git diff --cached --quiet -- src/main.rs; then
+  has_bin=1
+fi
+
+status=0
+if [ "$has_lib" -eq 1 ]; then
+  MUTANTS_SOURCE_DIR="$SNAPSHOT" MUTANTS_EXTRA_FILES="$DIFF" \
+    ./scripts/mutants-remote.sh --in-diff "$DIFF" && status=0 || status=$?
+fi
+if [ "$has_bin" -eq 1 ] && [ "$status" -eq 0 ]; then
+  MUTANTS_SOURCE_DIR="$SNAPSHOT" MUTANTS_EXTRA_FILES="$DIFF" \
+    ./scripts/mutants-remote.sh --config .cargo/mutants-bin.toml --in-diff "$DIFF" && status=0 || status=$?
+fi
 
 if [ "$(git write-tree)" != "$TREE" ]; then
   echo "mutants-staged: the index changed during the run, so the commit is not what was tested; stage it again and retry" >&2

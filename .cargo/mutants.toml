@@ -1,10 +1,13 @@
-# cargo-mutants configuration for Octoroute.
+# cargo-mutants configuration for Octoroute library targets.
 #
 # nextest fails fast on the first failing test instead of running the rest of
 # the test binary after a mutant is already caught.
 test_tool = "nextest"
 profile = "mutants"
-# `tests/source_hygiene.rs` checks static layout and cfg conventions and cannot
-# catch runtime mutants; skipping it avoids compiling and linking an extra
-# integration binary on every mutant.
-additional_cargo_args = ["--lib", "--bins", "--test", "gateway", "--test", "main_process"]
+# `src/main.rs` (12 mutants) is tested separately via `.cargo/mutants-bin.toml`
+# (`--bins --test main_process`) so the 2,334 library mutants skip compiling
+# and linking the executable binary, binary unit-test harness, and process
+# integration test on every mutant. `tests/source_hygiene.rs` checks static
+# layout and cfg conventions and cannot catch runtime mutants.
+exclude_globs = ["src/main.rs"]
+additional_cargo_args = ["--lib", "--test", "gateway"]
