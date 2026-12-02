@@ -119,7 +119,13 @@ pub(super) struct HttpProviderDispatch {
     pub(super) api_key: SecretString,
     pub(super) body: Bytes,
     pub(super) adapter: ProviderHttpAdapter,
-    pub(super) openrouter_profile: bool,
+    pub(super) headers: ProviderDispatchHeaders,
+}
+
+pub(super) enum ProviderDispatchHeaders {
+    Default,
+    OpenRouterAuto,
+    OpenCodeGo { session_id: String },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -253,6 +259,7 @@ impl ProviderRegistry {
         route_reasoning_effort: ReasoningEffort,
         priority: RoutePriority,
         queue_timeout_override: Option<Duration>,
+        session_id: Option<&str>,
     ) -> Result<ProviderAdmissionOutcome, ProviderRequestError> {
         let Some(runtime) = self.providers.get(name) else {
             return Ok(ProviderAdmissionOutcome::Rejected(
@@ -268,7 +275,7 @@ impl ProviderRegistry {
             )),
             ProviderRuntime::Http(provider) => {
                 provider
-                    .try_admit(request, priority, queue_timeout_override)
+                    .try_admit(request, priority, queue_timeout_override, session_id)
                     .await
             }
             ProviderRuntime::Codex(provider) => {
@@ -371,8 +378,10 @@ impl HttpProvider {
         request: &GatewayRequest,
         priority: RoutePriority,
         queue_timeout_override: Option<Duration>,
+        session_id: Option<&str>,
     ) -> Result<ProviderAdmissionOutcome, ProviderRequestError> {
-        // Check wire-protocol compatibility before taking a queue slot or resolving credentials.
+        // Check wire-protocol and profile compatibility before taking a queue slot
+        // or resolving credentials.
         let adapter = match (request.protocol(), self.protocol) {
             (InboundProtocol::ChatCompletions, ProviderProtocol::OpenAi) => {
                 ProviderHttpAdapter::Passthrough(ProviderProtocol::OpenAi)
@@ -392,6 +401,20 @@ impl HttpProvider {
                 return Ok(ProviderAdmissionOutcome::Rejected(
                     ProviderAdmissionState::Incompatible,
                 ));
+            }
+        };
+        let headers = match self.config.profile {
+            ProviderProfile::Passthrough => ProviderDispatchHeaders::Default,
+            ProviderProfile::OpenRouterAuto => ProviderDispatchHeaders::OpenRouterAuto,
+            ProviderProfile::OpenCodeGo => {
+                let Some(session_id) = session_id else {
+                    return Ok(ProviderAdmissionOutcome::Rejected(
+                        ProviderAdmissionState::Incompatible,
+                    ));
+                };
+                ProviderDispatchHeaders::OpenCodeGo {
+                    session_id: session_id.to_string(),
+                }
             }
         };
 
@@ -448,7 +471,7 @@ impl HttpProvider {
                     api_key,
                     body,
                     adapter,
-                    openrouter_profile: self.config.profile == ProviderProfile::OpenRouterAuto,
+                    headers,
                 }),
                 deadlines: UpstreamDeadlines::new(
                     self.config.timeout_ms,

@@ -1,9 +1,10 @@
-use reqwest::{Client, RequestBuilder, Url, redirect::Policy};
+use reqwest::{Client, ClientBuilder, RequestBuilder, Url, redirect::Policy};
 use secrecy::{ExposeSecret, SecretString};
 
 pub(crate) const LOCAL_CHAT_COMPLETIONS_PATH: &str = "v1/chat/completions";
+const USER_AGENT: &str = concat!("octoroute/", env!("CARGO_PKG_VERSION"));
 
-/// Build the one pooled client every Octoroute upstream shares.
+/// Shared builder for Octoroute's pooled cloud HTTP client.
 ///
 /// Redirects are refused rather than followed. Provider credentials travel in a
 /// custom `x-api-key` header on the Anthropic protocol, which reqwest does not
@@ -11,11 +12,16 @@ pub(crate) const LOCAL_CHAT_COMPLETIONS_PATH: &str = "v1/chat/completions";
 /// answering 3xx would otherwise receive the key; reqwest would also rewrite the
 /// POST to a GET against a host the operator never configured. A 3xx instead
 /// reaches the route executor as an ordinary pre-commit failure.
-pub(crate) fn build() -> Result<Client, reqwest::Error> {
+pub(crate) fn client_builder() -> ClientBuilder {
     Client::builder()
         .no_proxy()
         .redirect(Policy::none())
-        .build()
+        .user_agent(USER_AGENT)
+}
+
+/// Build the one pooled client every Octoroute upstream shares.
+pub(crate) fn build() -> Result<Client, reqwest::Error> {
+    client_builder().build()
 }
 
 pub(crate) fn endpoint_url(base: &Url, path: &str) -> Option<Url> {

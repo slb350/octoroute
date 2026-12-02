@@ -198,6 +198,7 @@ async fn admitted_lease_reports_the_configured_destination_model() {
             ReasoningEffort::Medium,
             RoutePriority::Normal,
             None,
+            None,
         )
         .await
         .expect("provider admission");
@@ -230,6 +231,7 @@ async fn adapter_incompatibility_is_an_admission_state_for_each_protocol() {
                 request,
                 ReasoningEffort::Medium,
                 RoutePriority::Normal,
+                None,
                 None,
             )
             .await
@@ -287,6 +289,7 @@ async fn registry_in_flight_tracks_http_and_codex_leases_and_native_body_handles
             ReasoningEffort::Medium,
             RoutePriority::Normal,
             None,
+            None,
         )
         .await
         .expect("http admit")
@@ -304,6 +307,7 @@ async fn registry_in_flight_tracks_http_and_codex_leases_and_native_body_handles
             &req,
             ReasoningEffort::Medium,
             RoutePriority::Normal,
+            None,
             None,
         )
         .await

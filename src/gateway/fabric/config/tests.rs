@@ -240,6 +240,7 @@ fn codex_and_external_managed_providers_reject_incompatible_fields() {
         "temperature = 0.2",
         "max_tokens = 1024",
         "profile = \"open_router_auto\"",
+        "profile = \"opencode_go\"",
     ] {
         let input = config_with(
             "executable = \"codex\"",
@@ -584,4 +585,11 @@ fn scoped_clients_validate_allowed_routes_and_resource_groups_cross_reference() 
     assert_eq!(RoutePrivacy::LocalOnly.as_str(), "local_only");
     assert_eq!(RoutePrivacy::CloudAllowed.as_str(), "cloud_allowed");
     assert_eq!(RoutePrivacy::CloudOnly.as_str(), "cloud_only");
+
+    let opencode_http = config_with(
+        "name = \"zai\"\nenabled = true",
+        "name = \"zai\"\nenabled = true\nprofile = \"opencode_go\"",
+    );
+    let parsed = FabricConfig::from_toml(&opencode_http).expect("opencode_go valid on HTTP");
+    assert_eq!(parsed.providers["zai"].profile, ProviderProfile::OpenCodeGo);
 }

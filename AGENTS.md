@@ -134,8 +134,14 @@ state of the last step tried.
 
 - On local and OpenAI-compatible HTTP paths, preserve the bounded JSON object
   and unknown request fields. Replace the client route name with the destination
-  model and enforce the server-owned policy whenever the OpenRouter Auto profile
-  is configured.
+  model, enforce the server-owned policy whenever the OpenRouter Auto profile is
+  configured, and send `User-Agent: octoroute/<version>` on pooled cloud HTTP
+  requests.
+- When a provider configures `profile = "opencode_go"`, require a validated
+  per-conversation session ID (from `X-Octoroute-Session`, or fallback
+  `x-opencode-session` when `X-Octoroute-Session` is absent) before taking a
+  permit or resolving credentials, fail closed as `incompatible` when no session
+  ID is supplied, and forward that ID upstream in `x-opencode-session`.
 - A configured HTTP provider default (`reasoning_effort`, `temperature`, or
   `max_tokens`) applies only when the adapter permits it and finds no
   corresponding caller control. Apply a local pool's `default_reasoning_effort`

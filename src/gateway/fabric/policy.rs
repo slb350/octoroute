@@ -10,6 +10,7 @@ use thiserror::Error;
 
 const PRIVACY_HEADER: &str = "x-octoroute-privacy";
 const SESSION_HEADER: &str = "x-octoroute-session";
+const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
 const JOB_HEADER: &str = "x-octoroute-job";
 const EXCLUDE_TARGETS_HEADER: &str = "x-octoroute-exclude-targets";
 const EXCLUDE_PROVIDER_HEADER: &str = "x-octoroute-exclude-provider";
@@ -59,10 +60,16 @@ pub struct RequestDirectives {
 }
 
 impl RequestDirectives {
-    /// Parse optional `X-Octoroute-Session`, `X-Octoroute-Job`, and exclusion headers.
+    /// Parse optional `X-Octoroute-Session` (falling back to `x-opencode-session`),
+    /// `X-Octoroute-Job`, and exclusion headers.
     pub fn from_headers(headers: &HeaderMap) -> Result<Self, RequestDirectivesError> {
-        let session_id = parse_bounded_header(headers, SESSION_HEADER)
-            .map_err(|_| RequestDirectivesError::InvalidSession)?;
+        let session_id = match parse_bounded_header(headers, SESSION_HEADER)
+            .map_err(|_| RequestDirectivesError::InvalidSession)?
+        {
+            Some(session_id) => Some(session_id),
+            None => parse_bounded_header(headers, OPENCODE_SESSION_HEADER)
+                .map_err(|_| RequestDirectivesError::InvalidSession)?,
+        };
         let job_id = parse_bounded_header(headers, JOB_HEADER)
             .map_err(|_| RequestDirectivesError::InvalidJob)?;
 
@@ -310,6 +317,37 @@ mod tests {
         assert_eq!(
             RequestDirectives::from_headers(&bad_headers),
             Err(RequestDirectivesError::InvalidExclusion)
+        );
+    }
+
+    #[test]
+    fn opencode_session_header_acts_as_validated_fallback_when_octoroute_session_is_absent() {
+        let mut only_opencode = HeaderMap::new();
+        only_opencode.insert("x-opencode-session", HeaderValue::from_static("ses_abc123"));
+        assert_eq!(
+            RequestDirectives::from_headers(&only_opencode)
+                .expect("valid x-opencode-session")
+                .session_id
+                .as_deref(),
+            Some("ses_abc123")
+        );
+
+        let mut both = HeaderMap::new();
+        both.insert(SESSION_HEADER, HeaderValue::from_static("octo-lease-1"));
+        both.insert("x-opencode-session", HeaderValue::from_static("ses_other"));
+        assert_eq!(
+            RequestDirectives::from_headers(&both)
+                .expect("X-Octoroute-Session takes precedence")
+                .session_id
+                .as_deref(),
+            Some("octo-lease-1")
+        );
+
+        let mut invalid = HeaderMap::new();
+        invalid.insert("x-opencode-session", HeaderValue::from_static("bad/id"));
+        assert_eq!(
+            RequestDirectives::from_headers(&invalid),
+            Err(RequestDirectivesError::InvalidSession)
         );
     }
 }

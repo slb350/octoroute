@@ -182,6 +182,7 @@ mod codex;
 mod commit_boundary;
 mod credential;
 mod local;
+mod opencode_go;
 mod preflight;
 mod provider;
 mod readiness;

@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.1.0] - 2026-12-01
+
+### Added
+
+- **OpenCode Go HTTP provider profile (`profile = "opencode_go"`):** requires a
+  validated per-conversation session ID before permit acquisition or credential
+  lookup (failing closed as `incompatible` for stateless requests so multi-step
+  routes can fall forward cleanly) and forwards it upstream in
+  `x-opencode-session`.
+- **Inbound `x-opencode-session` fallback:** when `X-Octoroute-Session` is
+  absent, Octoroute accepts a validated `x-opencode-session` header as the
+  session identifier for session pinning and OpenCode Go forwarding.
+- **Explicit cloud `User-Agent`:** pooled cloud HTTP requests and readiness
+  probes now send `User-Agent: octoroute/<version>`.
+
 ## [4.0.0] - 2026-11-29
 
 ### Added
@@ -936,7 +951,9 @@ gaps, and 45 smaller findings. The suite grew from 126 tests to 212.
 
 ---
 
-[Unreleased]: https://github.com/slb350/octoroute/compare/v3.1.1...HEAD
+[Unreleased]: https://github.com/slb350/octoroute/compare/v4.1.0...HEAD
+[4.1.0]: https://github.com/slb350/octoroute/compare/v4.0.0...v4.1.0
+[4.0.0]: https://github.com/slb350/octoroute/compare/v3.1.1...v4.0.0
 [3.1.1]: https://github.com/slb350/octoroute/compare/v3.1.0...v3.1.1
 [3.1.0]: https://github.com/slb350/octoroute/compare/v3.0.8...v3.1.0
 [3.0.8]: https://github.com/slb350/octoroute/compare/v3.0.7...v3.0.8

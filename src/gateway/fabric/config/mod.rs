@@ -325,6 +325,9 @@ pub enum ProviderProfile {
     #[default]
     Passthrough,
     OpenRouterAuto,
+    /// OpenCode Go requires a stable per-conversation `x-opencode-session` header.
+    #[serde(rename = "opencode_go")]
+    OpenCodeGo,
 }
 
 /// Supported reasoning settings exposed by configured backends.

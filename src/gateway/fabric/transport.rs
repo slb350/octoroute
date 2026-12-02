@@ -6,8 +6,8 @@ use super::{
     bounded_response::{self, BoundedResponseError},
     codex,
     provider::{
-        HttpProviderDispatch, ProviderDispatch, ProviderHttpAdapter, authorize_http,
-        is_upstream_credential_rejection,
+        HttpProviderDispatch, ProviderDispatch, ProviderDispatchHeaders, ProviderHttpAdapter,
+        authorize_http, is_upstream_credential_rejection,
     },
 };
 use crate::gateway::http_client::authorized;
@@ -35,6 +35,7 @@ use std::{
 use thiserror::Error;
 
 const OPENROUTER_TITLE: &str = "x-openrouter-title";
+const OPENCODE_SESSION: &str = "x-opencode-session";
 pub(super) const MAX_TRANSLATED_RESPONSE_BYTES: usize = 16_777_216;
 const MAX_ERROR_RESPONSE_BYTES: usize = 65_536;
 
@@ -191,8 +192,14 @@ async fn dispatch_http(
         .header(CONTENT_TYPE, "application/json")
         .body(dispatch.body);
     request = authorize_http(request, &dispatch.api_key, dispatch.adapter.protocol());
-    if dispatch.openrouter_profile {
-        request = request.header(OPENROUTER_TITLE, "Octoroute");
+    match dispatch.headers {
+        ProviderDispatchHeaders::Default => {}
+        ProviderDispatchHeaders::OpenRouterAuto => {
+            request = request.header(OPENROUTER_TITLE, "Octoroute");
+        }
+        ProviderDispatchHeaders::OpenCodeGo { session_id } => {
+            request = request.header(OPENCODE_SESSION, session_id);
+        }
     }
     let request = request
         .build()

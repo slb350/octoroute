@@ -1,8 +1,8 @@
 //! Shared fixtures and cached test clients for the fabric test suite.
 
 use super::{FabricConfig, FabricGatewayService, FabricTransport};
-use crate::gateway::env::Environment;
-use reqwest::{Client, redirect::Policy};
+use crate::gateway::{env::Environment, http_client};
+use reqwest::Client;
 use std::sync::OnceLock;
 
 /// One rustls client shared across unit tests so each test does not rebuild
@@ -17,9 +17,7 @@ pub(super) fn shared_http_client() -> Client {
     static CLIENT: OnceLock<Client> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
-            Client::builder()
-                .no_proxy()
-                .redirect(Policy::none())
+            http_client::client_builder()
                 .pool_max_idle_per_host(0)
                 .build()
                 .expect("shared test HTTP client")

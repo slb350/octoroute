@@ -112,6 +112,7 @@ where
                 plan.default_reasoning_effort,
                 plan.priority,
                 plan.queue_timeout_ms.map(Duration::from_millis),
+                ctx.directives.session_id.as_deref(),
             )
             .await;
         runtime
