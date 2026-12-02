@@ -70,7 +70,8 @@ Prometheus labels.
 
 - `GET /v1/budget` (`orchestrator`+) returns the live capacity, lane, quota
   window, squeeze cap, cooldown, override, and warm loaded-model view (also
-  printed as a table by `octoroute budget`).
+  queried via `octoroute budget`, pretty JSON by default or compact with
+  `--json`).
 - `GET /v1/usage` (`orchestrator`+) aggregates persisted token counts and
   latencies from SQLite filtered by `client`, `job_id`, `lease_id`, `target`,
   and `since`.

@@ -120,19 +120,32 @@ For a same-workstation deployment using `http://127.0.0.1:8080`, use
 
 ## Control-plane CLI
 
-The binary ships thin HTTP client subcommands for orchestrators and operators
-(pointing at `OCTOROUTE_URL` / `--url` with `OCTOROUTE_API_KEY` / `--api-key`):
+The binary ships thin HTTP client subcommands for orchestrators and operators.
+Target a running daemon with `--url` (defaulting to `OCTOROUTE_URL`, then
+`server.host:port` from `--config`, then `http://127.0.0.1:8081/`) and select a
+bearer secret by environment variable name with `--api-key-env` (never a raw
+secret on the command line; defaults to `OCTOROUTE_ADMIN_KEY`,
+`OCTOROUTE_ORCHESTRATOR_KEY`, `OCTOROUTE_API_KEY`, or configured clients from
+the process environment and optional `.env` beside `--config`). Pass `--json`
+for compact raw JSON output.
 
 ```bash
 octoroute budget
-octoroute lease acquire --route auto-route --job-id slice-42 --pin-policy strict
+octoroute lease acquire --route auto-route --job slice-42 --ttl 1800
+octoroute lease heartbeat <lease-id> --ttl 1800
 octoroute lease list
+octoroute lease get <lease-id>
 octoroute lease release <lease-id> --outcome ok
-octoroute quota push kimi --window weekly --used-pct 42.5 --reset-at 2026-12-06T00:00:00Z
-octoroute override set kimi --mode allow --ttl-s 3600
+octoroute quota push kimi --window weekly --used-pct 42.5 --resets-at 2026-12-06T00:00:00Z
+octoroute override set kimi --admit-cap 95 --hard-cap 98 --ttl 3600 --reason "pre-reset burst"
+octoroute override set kimi --drain --until-reset
+octoroute override clear kimi
 octoroute reload
 octoroute usage --since 2026-11-29T00:00:00Z
 ```
+
+See [CLI subcommands](docs/api-reference.md#cli-subcommands) for all flags and
+token-reporting options.
 
 ## Virtual models
 

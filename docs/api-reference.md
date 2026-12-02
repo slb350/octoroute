@@ -198,15 +198,33 @@ unhealthy/unauthenticated or any configured provider quota window is stale), or
 
 ## CLI subcommands
 
-The `octoroute` binary ships thin client subcommands targeting a running server
-(`--url`, `--api-key-env`, `--json`):
+The `octoroute` binary ships thin HTTP client subcommands targeting a running
+daemon without placing bearer secrets in argv.
 
-- `octoroute budget`
-- `octoroute lease acquire|heartbeat|release|list|get`
-- `octoroute quota push`
-- `octoroute override set|clear`
-- `octoroute reload`
-- `octoroute usage`
+### Global flags & resolution
+
+| Flag | Purpose |
+| --- | --- |
+| `-c, --config <PATH>` | Path to the v4 config file (default `config.toml`); also locates optional sibling `.env` |
+| `--url <URL>` | Daemon base URL (order: `--url`, `OCTOROUTE_URL`, `server.host:port` from `--config`, `http://127.0.0.1:8081/`) |
+| `--api-key-env <VAR>` | Environment variable holding the bearer token (default order: `OCTOROUTE_ADMIN_KEY`, `OCTOROUTE_ORCHESTRATOR_KEY`, `OCTOROUTE_API_KEY`, then configured `[[server.clients]]` keys from process env and sibling `.env`) |
+| `--json` | Emit compact raw JSON instead of pretty-printed JSON |
+
+### Subcommands
+
+- `octoroute config [-o, --output <PATH>]` — emit the v4 configuration template
+  to stdout or a new file (refuses to overwrite an existing file).
+- `octoroute budget` — `GET /v1/budget` (`orchestrator`+).
+- `octoroute lease acquire --route <NAME> [--privacy <local-only|cloud-allowed|cloud-only>] [--exclude <TARGET>]... [--job <ID>] [--ttl <SECS>] [--lease-id <ID>]` — `POST /v1/leases` (`orchestrator`+).
+- `octoroute lease heartbeat <LEASE_ID> [--ttl <SECS>]` — `POST /v1/leases/{id}/heartbeat` (`orchestrator`+).
+- `octoroute lease release <LEASE_ID> [--outcome <STR>] [--input-tokens <N>] [--output-tokens <N>] [--cache-read-tokens <N>] [--cache-write-tokens <N>]` — `DELETE /v1/leases/{id}` (`orchestrator`+).
+- `octoroute lease list` — `GET /v1/leases` (`orchestrator`+).
+- `octoroute lease get <LEASE_ID>` — `GET /v1/leases/{id}` (`orchestrator`+).
+- `octoroute quota push <PROVIDER> --window <NAME> --used-pct <PCT> [--resets-at <RFC3339>] [--source <STR>]` — `PUT /v1/providers/{name}/quota` (`orchestrator`+).
+- `octoroute override set <PROVIDER> [--drain] [--admit-cap <PCT>] [--hard-cap <PCT>] [--ttl <SECS>] [--until-reset] [--reason <TEXT>]` — `PUT /v1/providers/{name}/override` (`admin`).
+- `octoroute override clear <PROVIDER>` — `DELETE /v1/providers/{name}/override` (`admin`).
+- `octoroute reload` — `POST /v1/admin/reload` (`admin`).
+- `octoroute usage [--client <NAME>] [--job <ID>] [--lease <ID>] [--target <NAME>] [--since <RFC3339>]` — `GET /v1/usage` (`orchestrator`+).
 
 ## Security headers
 
