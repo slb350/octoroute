@@ -131,3 +131,146 @@ async fn busier_member_loses_to_an_idle_one_even_when_rotation_favours_it() {
     );
     drop(held);
 }
+
+#[tokio::test]
+async fn select_member_for_lease_balances_and_respects_session_caps_and_busy_members() {
+    use super::LocalProbeMode;
+    use std::collections::BTreeMap;
+
+    let servers = [
+        MockServer::start().await,
+        MockServer::start().await,
+        MockServer::start().await,
+    ];
+    for server in &servers {
+        mount_available(server, 1_000).await;
+    }
+    let mut config = worker_pool(&servers);
+    for member in &mut config.members {
+        member.max_active_sessions = 2;
+    }
+    let pool = LlamaCppPool::new(&config, &EmptyEnvironment).expect("pool");
+
+    // worker-0 has 2 active sessions (at cap -> skipped), worker-1 has 1, worker-2 has 0.
+    let sessions = BTreeMap::from([("worker-0".to_string(), 2), ("worker-1".to_string(), 1)]);
+    let (selected, _, max_sessions) = pool
+        .select_member_for_lease(&sessions)
+        .await
+        .expect("worker-2 must be selected");
+    assert_eq!(selected, "worker-2");
+    assert_eq!(max_sessions, 2);
+
+    // Even when cursor would favour worker-0 (at 1 < 2), worker-1 (0 active sessions) wins.
+    let sessions = BTreeMap::from([("worker-0".to_string(), 1), ("worker-2".to_string(), 1)]);
+    let (selected, _, _) = pool
+        .select_member_for_lease(&sessions)
+        .await
+        .expect("worker-1 has fewest sessions");
+    assert_eq!(selected, "worker-1");
+
+    // When every member is at its session cap, no member may be selected.
+    let full = BTreeMap::from([
+        ("worker-0".to_string(), 2),
+        ("worker-1".to_string(), 2),
+        ("worker-2".to_string(), 2),
+    ]);
+    assert_eq!(pool.select_member_for_lease(&full).await, None);
+
+    // Busy members remain eligible for lane leases (`MemberState::Busy`).
+    let busy_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/health"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"busy": true})))
+        .mount(&busy_server)
+        .await;
+    let mut busy_cfg = super::local_pool_tests::example().local_pools["workers"].clone();
+    busy_cfg.probe_mode = LocalProbeMode::Strata;
+    busy_cfg.context_admission = super::ContextAdmissionMode::Skip;
+    busy_cfg.status_path = None;
+    busy_cfg.members.truncate(1);
+    busy_cfg.members[0].base_url = reqwest::Url::parse(&busy_server.uri()).expect("mock URL");
+    let busy_pool = LlamaCppPool::new(&busy_cfg, &EmptyEnvironment).expect("busy pool");
+    let (busy_selected, _, _) = busy_pool
+        .select_member_for_lease(&BTreeMap::new())
+        .await
+        .expect("busy member is still lease-eligible");
+    assert_eq!(busy_selected, "worker-0");
+}
+
+#[tokio::test]
+async fn try_admit_with_options_respects_active_member_sessions_cap_and_tiebreak() {
+    use super::local_pool::LocalAdmitOptions;
+    use std::collections::BTreeMap;
+
+    let servers = [
+        MockServer::start().await,
+        MockServer::start().await,
+        MockServer::start().await,
+    ];
+    for server in &servers {
+        mount_available(server, 1_000).await;
+    }
+    let mut config = worker_pool(&servers);
+    for member in &mut config.members {
+        member.max_active_sessions = 2;
+    }
+    let pool = LlamaCppPool::new(&config, &EmptyEnvironment).expect("pool");
+
+    // worker-0 is at cap (2 >= 2), worker-1 has 1 (< 2), worker-2 has 0 -> worker-2 wins tiebreak.
+    let sessions = BTreeMap::from([("worker-0".to_string(), 2), ("worker-1".to_string(), 1)]);
+    let admitted = lease(
+        pool.try_admit_with_options(
+            &request(1_024),
+            LocalAdmitOptions {
+                active_member_sessions: Some(&sessions),
+                ..LocalAdmitOptions::default()
+            },
+        )
+        .await
+        .expect("admission"),
+    );
+    assert_eq!(admitted.member(), "worker-2");
+    assert_eq!(admitted.member_max_active_sessions(), 2);
+    drop(admitted);
+
+    // When all members are at cap, admission fails as Busy.
+    let full = BTreeMap::from([
+        ("worker-0".to_string(), 2),
+        ("worker-1".to_string(), 2),
+        ("worker-2".to_string(), 2),
+    ]);
+    let busy = pool
+        .try_admit_with_options(
+            &request(1_024),
+            LocalAdmitOptions {
+                active_member_sessions: Some(&full),
+                ..LocalAdmitOptions::default()
+            },
+        )
+        .await
+        .expect("busy outcome");
+    assert_eq!(busy.state(), PoolAdmissionState::Busy);
+
+    // Non-zero queue_timeout keeps in-flight-saturated members in the candidate set so queued
+    // callers wait for a freed permit instead of failing fast before entering the semaphore queue.
+    let queued_server = MockServer::start().await;
+    mount_available(&queued_server, 1_000).await;
+    let mut queued_cfg = super::local_pool_tests::example().local_pools["workers"].clone();
+    queued_cfg.queue_timeout_ms = 500;
+    queued_cfg.members.truncate(1);
+    queued_cfg.members[0].base_url = reqwest::Url::parse(&queued_server.uri()).expect("mock URL");
+    let queued_pool = LlamaCppPool::new(&queued_cfg, &EmptyEnvironment).expect("queued pool");
+    let held_lease = lease(queued_pool.try_admit(&request(1_024)).await.expect("first"));
+    let releaser = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        drop(held_lease);
+    });
+    let waited = lease(
+        queued_pool
+            .try_admit(&request(1_024))
+            .await
+            .expect("queued second"),
+    );
+    assert_eq!(waited.member(), "worker-0");
+    releaser.await.expect("join releaser");
+}

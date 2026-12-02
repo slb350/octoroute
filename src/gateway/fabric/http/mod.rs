@@ -18,7 +18,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, Request, Response, StatusCode, header::CONTENT_TYPE},
     middleware,
     response::IntoResponse,
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
 };
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
@@ -64,6 +64,10 @@ where
         .route(
             "/v1/providers/{name}/override",
             put(control::set_override::<T>).delete(control::clear_override::<T>),
+        )
+        .route(
+            "/v1/providers/{name}/cooldown",
+            delete(control::clear_cooldown::<T>),
         )
         .route("/v1/admin/reload", post(control::reload_config::<T>))
         .route("/metrics", get(metrics::<T>))

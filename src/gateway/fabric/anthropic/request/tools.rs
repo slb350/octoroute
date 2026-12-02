@@ -9,6 +9,14 @@ pub(super) fn translate_tools(
     destination: &mut Map<String, Value>,
 ) -> Result<(), AnthropicAdapterError> {
     let choice = source.get("tool_choice").filter(|value| !value.is_null());
+    let parallel_tool_calls = match source
+        .get("parallel_tool_calls")
+        .filter(|value| !value.is_null())
+    {
+        Some(Value::Bool(parallel)) => Some(*parallel),
+        Some(_) => return Err(AnthropicAdapterError::Incompatible("parallel_tool_calls")),
+        None => None,
+    };
     let Some(tools) = source.get("tools").filter(|value| !value.is_null()) else {
         // A `tool_choice` naming an array that is not there is not a request
         // this adapter can honor, and dropping it changes what the model may
@@ -19,6 +27,9 @@ pub(super) fn translate_tools(
             None => {}
             Some(Value::String(choice)) if choice == "none" => {}
             Some(_) => return Err(AnthropicAdapterError::Incompatible("tool_choice")),
+        }
+        if parallel_tool_calls == Some(false) {
+            return Err(AnthropicAdapterError::Incompatible("parallel_tool_calls"));
         }
         return Ok(());
     };
@@ -80,19 +91,18 @@ pub(super) fn translate_tools(
         translated.push(Value::Object(translated_tool));
     }
 
-    match choice {
+    let translated_choice = match choice {
         // The tools array stays even when the caller forbids new calls: prior
         // `tool_use`/`tool_result` blocks in the history are only valid
         // alongside the definitions they name.
         Some(Value::String(choice)) if choice == "none" => {
-            destination.insert("tool_choice".to_string(), json!({"type": "none"}));
+            if parallel_tool_calls == Some(false) {
+                return Err(AnthropicAdapterError::Incompatible("parallel_tool_calls"));
+            }
+            Some(tool_choice_object("none"))
         }
-        Some(Value::String(choice)) if choice == "auto" => {
-            destination.insert("tool_choice".to_string(), json!({"type": "auto"}));
-        }
-        Some(Value::String(choice)) if choice == "required" => {
-            destination.insert("tool_choice".to_string(), json!({"type": "any"}));
-        }
+        Some(Value::String(choice)) if choice == "auto" => Some(tool_choice_object("auto")),
+        Some(Value::String(choice)) if choice == "required" => Some(tool_choice_object("any")),
         Some(Value::Object(choice))
             if choice.get("type").and_then(Value::as_str) == Some("function") =>
         {
@@ -106,14 +116,23 @@ pub(super) fn translate_tools(
                 .get("name")
                 .and_then(Value::as_str)
                 .ok_or(AnthropicAdapterError::Incompatible("tool_choice"))?;
-            destination.insert(
-                "tool_choice".to_string(),
-                json!({"type": "tool", "name": name}),
-            );
+            let mut map = tool_choice_object("tool");
+            map.insert("name".to_string(), Value::String(name.to_string()));
+            Some(map)
         }
         Some(_) => return Err(AnthropicAdapterError::Incompatible("tool_choice")),
-        None => {}
+        None => (parallel_tool_calls == Some(false)).then(|| tool_choice_object("auto")),
+    };
+    if let Some(mut translated_choice) = translated_choice {
+        if parallel_tool_calls == Some(false) {
+            translated_choice.insert("disable_parallel_tool_use".to_string(), Value::Bool(true));
+        }
+        destination.insert("tool_choice".to_string(), Value::Object(translated_choice));
     }
     destination.insert("tools".to_string(), Value::Array(translated));
     Ok(())
+}
+
+fn tool_choice_object(choice_type: &str) -> Map<String, Value> {
+    Map::from_iter([("type".to_string(), Value::String(choice_type.to_string()))])
 }

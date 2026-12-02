@@ -8,7 +8,7 @@ use crate::gateway::fabric::{
     queue::{PriorityPermit, PrioritySemaphore, RoutePriority},
     resource_group::ResourceGroup,
 };
-use crate::gateway::http_client::authorized;
+use crate::gateway::{http_client::authorized, request::InboundProtocol};
 use bytes::Bytes;
 use reqwest::{Client, Response, StatusCode, Url};
 use secrecy::SecretString;
@@ -52,6 +52,7 @@ pub(super) struct Member {
     pub(super) slots_url: Url,
     pub(super) input_tokens_url: Url,
     pub(super) chat_url: Url,
+    pub(super) messages_url: Url,
     pub(super) permits: PrioritySemaphore,
     pub(super) resource_group: Option<ResourceGroup>,
     #[cfg(test)]
@@ -173,6 +174,14 @@ impl Member {
         if let Some(group) = &self.resource_group {
             group.mark_loaded_model(model);
         }
+    }
+
+    #[cfg(test)]
+    pub(super) async fn mark_ready_for_test(&self) {
+        *self.cached_health.lock().await = Some(CachedHealth {
+            checked_at: Instant::now(),
+            state: MemberState::Ready,
+        });
     }
 
     pub(super) async fn availability_state(&self) -> MemberState {
@@ -356,14 +365,21 @@ impl Member {
         }
     }
 
-    pub(super) async fn input_tokens(&self, body: Bytes) -> Result<u32, InputTokenError> {
+    pub(super) async fn input_tokens(
+        &self,
+        body: Bytes,
+        protocol: InboundProtocol,
+    ) -> Result<u32, InputTokenError> {
         match self.context_admission {
             ContextAdmissionMode::Skip => Ok(0),
-            ContextAdmissionMode::Estimate => {
-                // Conservative ~3 bytes/token estimate bounds context without needing llama.cpp `/input_tokens`.
-                Ok(u32::try_from(body.len().div_ceil(3)).unwrap_or(u32::MAX))
+            ContextAdmissionMode::Estimate => Ok(estimate_input_tokens(&body)),
+            ContextAdmissionMode::Exact => {
+                if protocol == InboundProtocol::AnthropicMessages {
+                    Ok(estimate_input_tokens(&body))
+                } else {
+                    self.exact_input_tokens(body).await
+                }
             }
-            ContextAdmissionMode::Exact => self.exact_input_tokens(body).await,
         }
     }
 
@@ -407,6 +423,11 @@ impl Member {
             }
         }
     }
+}
+
+fn estimate_input_tokens(body: &[u8]) -> u32 {
+    // Conservative ~3 bytes/token estimate bounds context without needing llama.cpp `/input_tokens`.
+    u32::try_from(body.len().div_ceil(3)).unwrap_or(u32::MAX)
 }
 
 fn classify_token_count_status(status: StatusCode) -> InputTokenError {
@@ -461,7 +482,8 @@ mod tests {
             status_url: None,
             slots_url: url.clone(),
             input_tokens_url: url.clone(),
-            chat_url: url,
+            chat_url: url.clone(),
+            messages_url: url,
             permits: PrioritySemaphore::new(1, 0),
             resource_group: None,
             max_in_flight: 1,

@@ -1,5 +1,7 @@
 //! Bounded in-memory and live-snapshot Prometheus metrics for the v4 fabric runtime.
 
+#[cfg(test)]
+mod reload_tests;
 mod render;
 
 use super::{FabricConfig, FallbackTrigger, PoolAdmissionState, ProviderAdmissionState};
@@ -85,9 +87,22 @@ impl ProviderResponseOutcome {
     }
 }
 
+fn copy_atomic_array<const N: usize>(src: &[AtomicU64; N]) -> [AtomicU64; N] {
+    std::array::from_fn(|index| AtomicU64::new(src[index].load(Ordering::Relaxed)))
+}
+
 pub(super) struct PoolCounters {
     pub(super) admissions: [AtomicU64; POOL_ADMISSION_STATES.len()],
     pub(super) fallbacks: [AtomicU64; FALLBACK_STATES.len()],
+}
+
+impl PoolCounters {
+    fn copy_from(prev: &Self) -> Self {
+        Self {
+            admissions: copy_atomic_array(&prev.admissions),
+            fallbacks: copy_atomic_array(&prev.fallbacks),
+        }
+    }
 }
 
 impl Default for PoolCounters {
@@ -106,6 +121,17 @@ pub(super) struct ProviderCounters {
     pub(super) probes: [AtomicU64; PROBE_STATES.len()],
 }
 
+impl ProviderCounters {
+    fn copy_from(prev: &Self) -> Self {
+        Self {
+            admissions: copy_atomic_array(&prev.admissions),
+            responses: copy_atomic_array(&prev.responses),
+            fallbacks: copy_atomic_array(&prev.fallbacks),
+            probes: copy_atomic_array(&prev.probes),
+        }
+    }
+}
+
 impl Default for ProviderCounters {
     fn default() -> Self {
         Self {
@@ -119,6 +145,14 @@ impl Default for ProviderCounters {
 
 pub(super) struct TokenCounters {
     pub(super) kinds: [AtomicU64; TOKEN_KINDS.len()],
+}
+
+impl TokenCounters {
+    fn copy_from(prev: &Self) -> Self {
+        Self {
+            kinds: copy_atomic_array(&prev.kinds),
+        }
+    }
 }
 
 impl Default for TokenCounters {
@@ -140,29 +174,61 @@ pub(super) struct FabricMetrics {
 }
 
 impl FabricMetrics {
+    #[cfg(test)]
     pub(super) fn new(config: &FabricConfig) -> Self {
+        Self::from_previous(config, None)
+    }
+
+    pub(super) fn from_previous(config: &FabricConfig, previous: Option<&Self>) -> Self {
         let mut tokens = BTreeMap::new();
-        for name in config.local_pools.keys() {
-            tokens.insert(format!("pool:{name}"), TokenCounters::default());
-        }
-        for name in config.providers.keys() {
-            tokens.insert(format!("provider:{name}"), TokenCounters::default());
+        for key in config
+            .local_pools
+            .keys()
+            .map(|name| format!("pool:{name}"))
+            .chain(
+                config
+                    .providers
+                    .keys()
+                    .map(|name| format!("provider:{name}")),
+            )
+        {
+            let counters = previous
+                .and_then(|prev| prev.tokens.get(&key))
+                .map_or_else(TokenCounters::default, TokenCounters::copy_from);
+            tokens.insert(key, counters);
         }
         Self {
             pools: config
                 .local_pools
                 .keys()
-                .map(|name| (name.clone(), PoolCounters::default()))
+                .map(|name| {
+                    let counters = previous
+                        .and_then(|prev| prev.pools.get(name))
+                        .map_or_else(PoolCounters::default, PoolCounters::copy_from);
+                    (name.clone(), counters)
+                })
                 .collect(),
             providers: config
                 .providers
                 .keys()
-                .map(|name| (name.clone(), ProviderCounters::default()))
+                .map(|name| {
+                    let counters = previous
+                        .and_then(|prev| prev.providers.get(name))
+                        .map_or_else(ProviderCounters::default, ProviderCounters::copy_from);
+                    (name.clone(), counters)
+                })
                 .collect(),
             tokens,
-            routing_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
-            routing_count: AtomicU64::new(0),
-            routing_sum_nanos: AtomicU64::new(0),
+            routing_buckets: previous.map_or_else(
+                || std::array::from_fn(|_| AtomicU64::new(0)),
+                |prev| copy_atomic_array(&prev.routing_buckets),
+            ),
+            routing_count: AtomicU64::new(
+                previous.map_or(0, |prev| prev.routing_count.load(Ordering::Relaxed)),
+            ),
+            routing_sum_nanos: AtomicU64::new(
+                previous.map_or(0, |prev| prev.routing_sum_nanos.load(Ordering::Relaxed)),
+            ),
         }
     }
 

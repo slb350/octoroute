@@ -1,6 +1,6 @@
 //! Provider request body construction, the OpenRouter Auto profile, and safe errors.
 
-use crate::gateway::fabric::{ProviderConfig, ProviderProfile};
+use crate::gateway::fabric::{OpenRouterCostTier, ProviderConfig, ProviderProfile};
 use crate::gateway::request::{FieldOverride, GatewayRequest, GatewayRequestError};
 use bytes::Bytes;
 use serde_json::{Map, Number, Value};
@@ -38,7 +38,10 @@ pub(super) fn build_open_ai_body(
 ) -> Result<Bytes, ProviderRequestError> {
     let object = request.body();
     let openrouter_plugins = if config.profile == ProviderProfile::OpenRouterAuto {
-        Some(openrouter_auto_plugins(object.get("plugins"))?)
+        Some(openrouter_auto_plugins(
+            object.get("plugins"),
+            config.cost_tier,
+        )?)
     } else {
         None
     };
@@ -54,12 +57,7 @@ pub(super) fn build_open_ai_body(
     {
         overrides.push(("reasoning_effort", FieldOverride::Str(effort.as_str())));
     }
-    if let Some(temperature) = config.temperature
-        && !present(object, "temperature")
-    {
-        let number = Number::from_f64(temperature).ok_or(ProviderRequestError::Serialization)?;
-        overrides.push(("temperature", FieldOverride::Number(number)));
-    }
+    push_temperature_default(config, object, &mut overrides)?;
     if let Some(max_tokens) = config.max_tokens
         && !present(object, "max_tokens")
         && !present(object, "max_completion_tokens")
@@ -73,7 +71,49 @@ pub(super) fn build_open_ai_body(
     Ok(request.body_bytes_for_model_with_overrides(&config.model, &overrides)?)
 }
 
-fn openrouter_auto_plugins(existing: Option<&Value>) -> Result<Value, ProviderRequestError> {
+/// Apply provider-configured defaults on OpenAI Responses passthrough when omitted by the caller.
+pub(super) fn build_open_ai_responses_body(
+    config: &ProviderConfig,
+    request: &GatewayRequest,
+) -> Result<Bytes, ProviderRequestError> {
+    let object = request.body();
+    let reasoning_val = config
+        .reasoning_effort
+        .filter(|_| !present(object, "reasoning"))
+        .map(|effort| serde_json::json!({"effort": effort.as_str()}));
+
+    let mut overrides = Vec::with_capacity(3);
+    if let Some(reasoning_val) = reasoning_val.as_ref() {
+        overrides.push(("reasoning", FieldOverride::Value(reasoning_val)));
+    }
+    push_temperature_default(config, object, &mut overrides)?;
+    if let Some(max_tokens) = config.max_tokens
+        && !present(object, "max_output_tokens")
+    {
+        overrides.push(("max_output_tokens", FieldOverride::U32(max_tokens)));
+    }
+
+    Ok(request.body_bytes_for_model_with_overrides(&config.model, &overrides)?)
+}
+
+fn push_temperature_default(
+    config: &ProviderConfig,
+    object: &Map<String, Value>,
+    overrides: &mut Vec<(&'static str, FieldOverride<'_>)>,
+) -> Result<(), ProviderRequestError> {
+    if let Some(temperature) = config.temperature
+        && !present(object, "temperature")
+    {
+        let number = Number::from_f64(temperature).ok_or(ProviderRequestError::Serialization)?;
+        overrides.push(("temperature", FieldOverride::Number(number)));
+    }
+    Ok(())
+}
+
+fn openrouter_auto_plugins(
+    existing: Option<&Value>,
+    cost_tier: Option<OpenRouterCostTier>,
+) -> Result<Value, ProviderRequestError> {
     let mut plugins = match existing {
         None | Some(Value::Null) => Vec::with_capacity(1),
         Some(Value::Array(plugins)) => plugins.clone(),
@@ -113,7 +153,11 @@ fn openrouter_auto_plugins(existing: Option<&Value>) -> Result<Value, ProviderRe
     );
     plugin.insert(
         "cost_tier".to_string(),
-        Value::String(OPENROUTER_COST_TIER.to_string()),
+        Value::String(
+            cost_tier
+                .map_or(OPENROUTER_COST_TIER, OpenRouterCostTier::as_str)
+                .to_string(),
+        ),
     );
     for field in OPENROUTER_CLIENT_STEERING_FIELDS {
         plugin.remove(field);
@@ -130,17 +174,7 @@ pub(super) fn build_anthropic_native_body(
     config: &ProviderConfig,
     request: &GatewayRequest,
 ) -> Result<Bytes, ProviderRequestError> {
-    let has_max_tokens = request
-        .body()
-        .get("max_tokens")
-        .is_some_and(|value| !value.is_null());
-    if !has_max_tokens && let Some(default_max) = config.max_tokens {
-        return Ok(request.body_bytes_for_model_with_overrides(
-            &config.model,
-            &[("max_tokens", FieldOverride::U32(default_max))],
-        )?);
-    }
-    Ok(request.body_bytes_for_model(&config.model)?)
+    Ok(request.body_bytes_for_model_with_max_tokens_default(&config.model, config.max_tokens)?)
 }
 
 /// Provider registry construction failures that never include credentials.

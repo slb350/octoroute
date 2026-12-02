@@ -71,9 +71,13 @@ async fn pool_lease_debug_names_safe_routing_fields_and_redacts_sensitive_fields
         resource_group: None,
         model: "coding-worker-model".to_string(),
         model_revision: "revision-safe".to_string(),
+        client: reqwest::Client::new(),
         chat_url: Url::parse("http://127.0.0.1/v1/chat/completions").expect("URL"),
         api_key: Some(SecretString::from("member-secret".to_string())),
         request_body: Bytes::from_static(b"prompt-secret"),
+        protocol: crate::gateway::request::InboundProtocol::ChatCompletions,
+        anthropic_beta: None,
+        member_max_active_sessions: 1,
         deadlines: UpstreamDeadlines::new(1_000, None),
         permits,
     };
@@ -277,7 +281,12 @@ async fn select_member_for_lease_rotates_and_respects_enabled_and_pinned_options
     let mut disabled_cfg = pool_config.clone();
     disabled_cfg.enabled = false;
     let disabled_pool = LlamaCppPool::new(&disabled_cfg, &EmptyEnvironment).expect("disabled");
-    assert_eq!(disabled_pool.select_member_for_lease().await, None);
+    assert_eq!(
+        disabled_pool
+            .select_member_for_lease(&BTreeMap::new())
+            .await,
+        None
+    );
 
     let pool = LlamaCppPool::with_client_and_groups(
         &pool_config,
@@ -286,11 +295,12 @@ async fn select_member_for_lease_rotates_and_respects_enabled_and_pinned_options
         &groups,
     )
     .expect("pool");
+    let empty_sessions = BTreeMap::new();
     let picks = [
-        pool.select_member_for_lease().await,
-        pool.select_member_for_lease().await,
-        pool.select_member_for_lease().await,
-        pool.select_member_for_lease().await,
+        pool.select_member_for_lease(&empty_sessions).await,
+        pool.select_member_for_lease(&empty_sessions).await,
+        pool.select_member_for_lease(&empty_sessions).await,
+        pool.select_member_for_lease(&empty_sessions).await,
     ];
     assert_eq!(
         picks,
@@ -475,4 +485,46 @@ async fn strata_health_and_status_probes_classify_busy_unhealthy_and_cache_404()
             "status payload {body}"
         );
     }
+}
+
+#[tokio::test]
+async fn ranked_candidates_distinguishes_lease_order_vs_dispatch_order_and_disabled_lease_selection()
+ {
+    let mut pool_config = config().local_pools["workers"].clone();
+    pool_config.members.truncate(2);
+    for member in &mut pool_config.members {
+        member.max_in_flight = 4;
+        member.max_active_sessions = 4;
+    }
+
+    let mut disabled_cfg = pool_config.clone();
+    disabled_cfg.enabled = false;
+    let disabled_pool = LlamaCppPool::new(&disabled_cfg, &EmptyEnvironment).expect("disabled");
+    assert_eq!(
+        disabled_pool
+            .select_member_for_lease(&BTreeMap::new())
+            .await,
+        None
+    );
+
+    let pool = LlamaCppPool::new(&pool_config, &EmptyEnvironment).expect("pool");
+    // worker-0: active_sessions = 0, in_flight = 1
+    // worker-1: active_sessions = 1, in_flight = 0
+    let _held = pool.inner.members[0]
+        .permits
+        .try_acquire()
+        .expect("hold one in-flight permit on worker-0");
+    let sessions = BTreeMap::from([("worker-1".to_string(), 1)]);
+
+    let lease_ranked = pool.ranked_candidates(Some(&sessions), true, true);
+    assert_eq!(
+        lease_ranked[0].member.name, "worker-0",
+        "lease_order=true must prefer active_sessions=0, in_flight=1 over active_sessions=1, in_flight=0"
+    );
+
+    let dispatch_ranked = pool.ranked_candidates(Some(&sessions), false, true);
+    assert_eq!(
+        dispatch_ranked[0].member.name, "worker-1",
+        "lease_order=false must prefer in_flight=0, active_sessions=1 over in_flight=1, active_sessions=0"
+    );
 }

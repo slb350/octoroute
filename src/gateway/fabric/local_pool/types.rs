@@ -1,11 +1,14 @@
 //! Public admission outcomes, leases, options, and build errors for local inference pools.
 
 use super::member::MemberPermits;
-use crate::gateway::fabric::{queue::RoutePriority, transport::UpstreamDeadlines};
+use crate::gateway::{
+    fabric::{queue::RoutePriority, transport::UpstreamDeadlines},
+    request::InboundProtocol,
+};
 use bytes::Bytes;
-use reqwest::Url;
+use reqwest::{Client, Url};
 use secrecy::SecretString;
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 use thiserror::Error;
 
 /// Fail-closed result of trying to admit one request to a local pool.
@@ -51,6 +54,8 @@ pub(crate) struct LocalAdmitOptions<'a> {
     pub(crate) queue_timeout_override: Option<Duration>,
     pub(crate) pinned_member: Option<&'a str>,
     pub(crate) allow_replica_failover: bool,
+    pub(crate) active_member_sessions: Option<&'a BTreeMap<String, usize>>,
+    pub(crate) anthropic_beta: Option<&'a str>,
 }
 
 /// Lease held through the complete upstream response body.
@@ -60,9 +65,13 @@ pub struct PoolLease {
     pub(super) resource_group: Option<String>,
     pub(super) model: String,
     pub(super) model_revision: String,
+    pub(super) client: Client,
     pub(super) chat_url: Url,
     pub(super) api_key: Option<SecretString>,
     pub(super) request_body: Bytes,
+    pub(super) protocol: InboundProtocol,
+    pub(super) anthropic_beta: Option<String>,
+    pub(super) member_max_active_sessions: usize,
     pub(super) deadlines: UpstreamDeadlines,
     pub(super) permits: MemberPermits,
 }
@@ -107,19 +116,29 @@ impl PoolLease {
         &self.chat_url
     }
 
+    pub fn member_max_active_sessions(&self) -> usize {
+        self.member_max_active_sessions
+    }
+
     pub(crate) fn into_transport_parts(
         self,
     ) -> (
+        Client,
         Url,
         Option<SecretString>,
         Bytes,
+        InboundProtocol,
+        Option<String>,
         UpstreamDeadlines,
         MemberPermits,
     ) {
         (
+            self.client,
             self.chat_url,
             self.api_key,
             self.request_body,
+            self.protocol,
+            self.anthropic_beta,
             self.deadlines,
             self.permits,
         )

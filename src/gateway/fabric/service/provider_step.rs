@@ -113,6 +113,7 @@ where
                 plan.priority,
                 plan.queue_timeout_ms.map(Duration::from_millis),
                 ctx.directives.session_id.as_deref(),
+                ctx.directives.anthropic_beta.as_deref(),
             )
             .await;
         runtime
@@ -178,6 +179,7 @@ where
                 now_secs: now,
                 ttl_secs: i64::try_from(runtime.config.server.default_lease_ttl_s).unwrap_or(1_800),
                 target_max_sessions: target_max,
+                member_max_sessions: None,
                 group_max_sessions: None,
             };
             match self.store.try_acquire_lease(&req) {

@@ -98,12 +98,15 @@ Rust source and test file below 600 lines (and never above 800).
 Unit and integration coverage should preserve these invariants:
 
 - unknown request fields survive destination model rewriting across chat,
-  native `/v1/messages`, and native `/v1/responses`;
+  native `/v1/messages` (including validated `anthropic-beta` passthrough), and
+  native `/v1/responses` (with provider defaults);
 - malformed or unsupported content is not admitted locally;
 - local pool admission distinguishes disabled, incompatible, busy, unhealthy,
   context-overflow, and token-count-unavailable states across `llama_cpp`,
-  `strata`, `omlx`, and `openai_compatible` probe modes, plus shared
-  `resource_groups` concurrency and loaded-model preference;
+  `strata`, `omlx`, and `openai_compatible` probe modes, supports native
+  `/v1/messages` when `"messages"` is declared in `capabilities`, enforces
+  per-member `max_active_sessions`, and coordinates shared `resource_groups`
+  concurrency and loaded-model preference;
 - connect-time local IP validation rejects public IPs, `/0` CIDRs, and
   IPv4-mapped IPv6 bypasses while permitting loopback, private ranges, and
   explicit `trusted_local_cidrs`;
@@ -117,17 +120,26 @@ Unit and integration coverage should preserve these invariants:
   opt-in `same_model_replica` rebinds `member_name` in SQLite and
   `allow_context_escalation` escalates only on `context_overflow`;
 - quota windows enforce `admit_cap_pct` / `hard_cap_pct` hysteresis,
-  pre-reset squeeze schedules, staleness policy, reactive 429 cooldowns, and
+  pre-reset squeeze schedules, staleness policy, reactive 429 cooldowns
+  (including admin `DELETE /v1/providers/{name}/cooldown`), and
   TTL/until-reset overrides persisted in SQLite WAL;
 - retried `DELETE /v1/leases/{id}` is atomic and idempotent without
-  double-counting usage or metrics;
+  double-counting usage or metrics, and background retention prunes inactive
+  leases older than `usage_retention_days` in bounded batches;
 - cached readiness resolves credentials only on refresh, coalesces concurrent
   callers, omits per-target details for unauthenticated/inference callers, and
   never includes prompt data;
-- Anthropic messages, tools, reasoning, coding-harness ergonomics
-  (`stream_options`, echoed `reasoning_content`, `""` tool results,
+- Anthropic messages, tools, `parallel_tool_calls`, `response_format`
+  (`json_schema` -> `output_config.format`), reasoning, coding-harness
+  ergonomics (`stream_options`, echoed `reasoning_content`, `""` tool results,
   `strict: false`), finish reasons, usage, errors, and fragmented SSE translate
   into OpenAI-compatible shapes;
+- `open_router_auto` enforces `cost_tier` (`low` | `medium` | `high` | `max`)
+  exclusively on `profile = "open_router_auto"`;
+- generated `config.toml` round-trips through `FabricConfig` and live reload
+  keeps the previous state on invalid configs while preserving monotonic
+  Prometheus metrics, warm `loaded_model` on `resource_groups`, and live local
+  HTTP clients on `PoolLease`;
 - Codex child environments exclude gateway/provider secrets and every run is
   ephemeral, read-only, bounded, and contract-validated;
 - each fallback class requires its matching configured trigger;

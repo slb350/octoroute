@@ -10,19 +10,28 @@ use member::{InputTokenError, Member, MemberState};
 pub(crate) use types::LocalAdmitOptions;
 pub use types::{LlamaCppPoolBuildError, PoolAdmissionOutcome, PoolAdmissionState, PoolLease};
 
+/// Preferred alias for a local inference pool.
+pub type LocalPool = LlamaCppPool;
+/// Preferred alias for local pool build failures.
+pub type LocalPoolBuildError = LlamaCppPoolBuildError;
+
 use super::{
     LocalCapability, LocalPoolConfig, queue::PrioritySemaphore,
     resource_group::ResourceGroupRegistry, transport::UpstreamDeadlines,
 };
 use crate::gateway::{
     env::Environment,
-    http_client::{LOCAL_CHAT_COMPLETIONS_PATH, endpoint_url},
-    request::{GatewayRequest, GatewayRequestError, RequestFeature, validate_destination_model},
+    http_client::{LOCAL_CHAT_COMPLETIONS_PATH, LOCAL_MESSAGES_PATH, endpoint_url},
+    request::{
+        GatewayRequest, GatewayRequestError, InboundProtocol, RequestFeature,
+        validate_destination_model,
+    },
 };
 use bytes::Bytes;
 use reqwest::{Client, Url};
 use secrecy::ExposeSecret;
 use std::{
+    collections::BTreeMap,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -52,7 +61,7 @@ struct PoolInner {
 struct RankedMember<'a> {
     index: usize,
     member: &'a Member,
-    rank: (usize, u8, u16, usize),
+    rank: (usize, usize, u8, u16, usize),
 }
 
 impl LlamaCppPool {
@@ -120,6 +129,7 @@ impl LlamaCppPool {
                 slots_url: resolve(&member.base_url, SLOTS_PATH, &member.name)?,
                 input_tokens_url: resolve(&member.base_url, INPUT_TOKENS_PATH, &member.name)?,
                 chat_url: resolve(&member.base_url, LOCAL_CHAT_COMPLETIONS_PATH, &member.name)?,
+                messages_url: resolve(&member.base_url, LOCAL_MESSAGES_PATH, &member.name)?,
                 permits: PrioritySemaphore::new(member.max_in_flight, config.max_queue_depth),
                 resource_group,
                 #[cfg(test)]
@@ -157,17 +167,30 @@ impl LlamaCppPool {
         &self.inner.config
     }
 
+    #[cfg(test)]
+    pub(crate) async fn mark_members_ready_for_test(&self) {
+        for member in &self.inner.members {
+            member.mark_ready_for_test().await;
+        }
+    }
+
     /// Total active in-flight turns across all members.
     pub(crate) fn in_flight(&self) -> usize {
         self.inner.members.iter().map(Member::in_flight).sum()
     }
 
-    /// Select the best healthy member for an explicit lane lease (`POST /v1/leases`).
-    pub(crate) async fn select_member_for_lease(&self) -> Option<(String, Option<String>, usize)> {
+    /// Select the best healthy member for an explicit lane lease (`POST /v1/leases`),
+    /// preferring fewer active sessions and skipping members already at `max_active_sessions`.
+    pub(crate) async fn select_member_for_lease(
+        &self,
+        active_member_sessions: &BTreeMap<String, usize>,
+    ) -> Option<(String, Option<String>, usize)> {
         if !self.inner.config.enabled {
             return None;
         }
-        for RankedMember { index, member, .. } in self.candidates_with_busy() {
+        for RankedMember { index, member, .. } in
+            self.ranked_candidates(Some(active_member_sessions), true, true)
+        {
             if matches!(
                 member.availability_state().await,
                 MemberState::Ready | MemberState::Busy
@@ -223,6 +246,7 @@ impl LlamaCppPool {
         let queue_timeout = options
             .queue_timeout_override
             .unwrap_or_else(|| Duration::from_millis(self.inner.config.queue_timeout_ms));
+        let include_busy = !queue_timeout.is_zero();
 
         let candidates = match (options.pinned_member, options.allow_replica_failover) {
             (Some(pinned), false) => {
@@ -240,24 +264,16 @@ impl LlamaCppPool {
                 vec![RankedMember {
                     index,
                     member,
-                    rank: (0, 0, 0, 0),
+                    rank: (0, 0, 0, 0, 0),
                 }]
             }
             (Some(pinned), true) => {
-                let mut list = if queue_timeout.is_zero() {
-                    self.candidates()
-                } else {
-                    self.candidates_with_busy()
-                };
+                let mut list = self.ranked_candidates(None, false, include_busy);
                 list.sort_by_key(|c| (c.member.name != pinned, c.rank));
                 list
             }
             (None, _) => {
-                if queue_timeout.is_zero() {
-                    self.candidates()
-                } else {
-                    self.candidates_with_busy()
-                }
+                self.ranked_candidates(options.active_member_sessions, false, include_busy)
             }
         };
 
@@ -301,7 +317,10 @@ impl LlamaCppPool {
                     bytes
                 }
             };
-            let input_tokens = match member.input_tokens(request_body.clone()).await {
+            let input_tokens = match member
+                .input_tokens(request_body.clone(), request.protocol())
+                .await
+            {
                 Ok(input_tokens) => input_tokens,
                 Err(InputTokenError::Transport) => continue,
                 Err(InputTokenError::Unsupported) => {
@@ -336,15 +355,29 @@ impl LlamaCppPool {
             self.inner
                 .cursor
                 .store((index + 1) % self.inner.members.len(), Ordering::Relaxed);
+            let protocol = request.protocol();
+            let target_url = if protocol == InboundProtocol::AnthropicMessages {
+                member.messages_url.clone()
+            } else {
+                member.chat_url.clone()
+            };
+            let anthropic_beta = (protocol == InboundProtocol::AnthropicMessages)
+                .then_some(options.anthropic_beta)
+                .flatten()
+                .map(str::to_string);
             return Ok(PoolAdmissionOutcome::Admitted(Box::new(PoolLease {
                 pool: self.inner.config.name.clone(),
                 member: member.name.clone(),
                 resource_group: member.resource_group.as_ref().map(|g| g.name().to_string()),
                 model: self.inner.config.model.clone(),
                 model_revision: self.inner.config.model_revision.clone(),
-                chat_url: member.chat_url.clone(),
+                client: member.client.clone(),
+                chat_url: target_url,
                 api_key: member.api_key.clone(),
                 request_body,
+                protocol,
+                anthropic_beta,
+                member_max_active_sessions: member.max_active_sessions,
                 deadlines: UpstreamDeadlines::new(
                     self.inner.config.timeout_ms,
                     self.inner.config.first_byte_timeout_ms,
@@ -388,6 +421,12 @@ impl LlamaCppPool {
     }
 
     fn request_body(&self, request: &GatewayRequest) -> Result<Bytes, GatewayRequestError> {
+        if request.protocol() == InboundProtocol::AnthropicMessages {
+            return request.body_bytes_for_model_with_max_tokens_default(
+                &self.inner.config.model,
+                Some(self.inner.config.default_max_output_tokens),
+            );
+        }
         if self
             .inner
             .config
@@ -407,15 +446,14 @@ impl LlamaCppPool {
         self.inner.token_count_probe_body.clone()
     }
 
-    fn candidates(&self) -> Vec<RankedMember<'_>> {
-        let mut candidates = self.candidates_with_busy();
-        candidates.retain(|candidate| candidate.member.immediately_available());
-        candidates
-    }
-
-    /// Snapshot load once; prefer lower in-flight load, warm loaded model on
+    /// Snapshot load once; prefer lower in-flight / active-session load, warm loaded model on
     /// shared resource group, configured priority, and rotating cursor.
-    fn candidates_with_busy(&self) -> Vec<RankedMember<'_>> {
+    fn ranked_candidates(
+        &self,
+        session_counts: Option<&BTreeMap<String, usize>>,
+        lease_order: bool,
+        include_busy: bool,
+    ) -> Vec<RankedMember<'_>> {
         let count = self.inner.members.len();
         let cursor = self.inner.cursor.load(Ordering::Relaxed) % count;
         let model = self.inner.config.model.as_str();
@@ -424,19 +462,58 @@ impl LlamaCppPool {
             .members
             .iter()
             .enumerate()
-            .map(|(index, member)| {
+            .filter_map(|(index, member)| {
+                if !include_busy && !member.immediately_available() {
+                    return None;
+                }
+                let active_sessions = match session_counts {
+                    Some(counts) => {
+                        let current = counts.get(&member.name).copied().unwrap_or(0);
+                        if current >= member.max_active_sessions {
+                            return None;
+                        }
+                        current
+                    }
+                    None => 0,
+                };
                 let in_flight = member.in_flight();
                 let model_cold = u8::from(!member.has_loaded_model(model));
                 let rotation = (index + count - cursor) % count;
-                RankedMember {
+                let rank = if lease_order {
+                    (
+                        active_sessions,
+                        in_flight,
+                        model_cold,
+                        member.priority,
+                        rotation,
+                    )
+                } else {
+                    (
+                        in_flight,
+                        active_sessions,
+                        model_cold,
+                        member.priority,
+                        rotation,
+                    )
+                };
+                Some(RankedMember {
                     index,
                     member,
-                    rank: (in_flight, model_cold, member.priority, rotation),
-                }
+                    rank,
+                })
             })
             .collect::<Vec<_>>();
         candidates.sort_unstable_by_key(|candidate| candidate.rank);
         candidates
+    }
+
+    #[cfg(test)]
+    fn candidates(&self) -> Vec<RankedMember<'_>> {
+        self.ranked_candidates(None, false, false)
+    }
+
+    fn candidates_with_busy(&self) -> Vec<RankedMember<'_>> {
+        self.ranked_candidates(None, false, true)
     }
 }
 

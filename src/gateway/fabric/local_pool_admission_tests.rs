@@ -245,3 +245,145 @@ async fn token_count_credential_rejection_is_not_retried_against_the_next_member
 
     assert_eq!(outcome.state(), PoolAdmissionState::Unauthenticated);
 }
+
+#[tokio::test]
+async fn anthropic_messages_admit_uses_messages_url_injects_max_tokens_and_skips_openai_token_count()
+ {
+    use super::{ContextAdmissionMode, LocalCapability, local_pool::LocalAdmitOptions};
+    use crate::gateway::request::{GatewayRequest, InboundProtocol};
+    use serde_json::Value;
+
+    let server = MockServer::start().await;
+    mount_ready_but_never_counted(&server).await;
+
+    let mut config = single_member_pool(&server);
+    let pool_without_messages = LlamaCppPool::new(&config, &EmptyEnvironment).expect("pool");
+
+    let anthropic_no_max = GatewayRequest::parse_for_protocol(
+        &serde_json::to_vec(&json!({
+            "model": "worker",
+            "messages": [{"role": "user", "content": "hello local anthropic"}]
+        }))
+        .expect("json"),
+        InboundProtocol::AnthropicMessages,
+    )
+    .expect("anthropic request");
+
+    assert_eq!(
+        pool_without_messages
+            .try_admit(&anthropic_no_max)
+            .await
+            .expect("outcome")
+            .state(),
+        PoolAdmissionState::Incompatible
+    );
+
+    config.capabilities.insert(LocalCapability::Messages);
+    config.context_admission = ContextAdmissionMode::Exact;
+    let pool = LlamaCppPool::new(&config, &EmptyEnvironment).expect("pool");
+
+    let admitted = pool
+        .try_admit_with_options(
+            &anthropic_no_max,
+            LocalAdmitOptions {
+                anthropic_beta: Some("interleaved-thinking-2025-05-14"),
+                ..LocalAdmitOptions::default()
+            },
+        )
+        .await
+        .expect("admission")
+        .into_lease()
+        .expect("admitted lease");
+
+    assert_eq!(admitted.chat_url().path(), "/v1/messages");
+    assert_eq!(admitted.member_max_active_sessions(), 1);
+    let (_client, target_url, _api_key, body, protocol, beta, _deadlines, permits) =
+        admitted.into_transport_parts();
+    drop(permits);
+    assert_eq!(target_url.path(), "/v1/messages");
+    assert_eq!(protocol, InboundProtocol::AnthropicMessages);
+    assert_eq!(beta.as_deref(), Some("interleaved-thinking-2025-05-14"));
+
+    let parsed: Value = serde_json::from_slice(&body).expect("serialized body");
+    assert_eq!(parsed["model"], "coding-worker-model");
+    assert_eq!(parsed["max_tokens"], config.default_max_output_tokens);
+    assert!(
+        parsed.get("reasoning_effort").is_none(),
+        "must not inject OpenAI reasoning_effort into Anthropic body: {parsed}"
+    );
+
+    // `max_tokens: null` must also be replaced once without duplicate JSON keys.
+    let nulled_max = GatewayRequest::parse_for_protocol(
+        &serde_json::to_vec(&json!({
+            "model": "worker",
+            "max_tokens": null,
+            "messages": [{"role": "user", "content": "hello"}]
+        }))
+        .expect("json"),
+        InboundProtocol::AnthropicMessages,
+    )
+    .expect("request");
+    let lease_null = pool
+        .try_admit(&nulled_max)
+        .await
+        .expect("admission")
+        .into_lease()
+        .expect("lease");
+    let (_, _, _, body_null, _, _, _, permits_null) = lease_null.into_transport_parts();
+    drop(permits_null);
+    let raw_null = std::str::from_utf8(&body_null).expect("utf8");
+    assert_eq!(raw_null.matches("\"max_tokens\"").count(), 1, "{raw_null}");
+    let parsed_null: Value = serde_json::from_str(raw_null).expect("body_null");
+    assert_eq!(parsed_null["max_tokens"], config.default_max_output_tokens);
+
+    // Caller-provided max_tokens must be preserved.
+    let explicit_max = GatewayRequest::parse_for_protocol(
+        &serde_json::to_vec(&json!({
+            "model": "worker",
+            "max_tokens": 512,
+            "messages": [{"role": "user", "content": "hello"}]
+        }))
+        .expect("json"),
+        InboundProtocol::AnthropicMessages,
+    )
+    .expect("request");
+    let lease2 = pool
+        .try_admit(&explicit_max)
+        .await
+        .expect("admission")
+        .into_lease()
+        .expect("lease");
+    let (_, _, _, body2, _, _, _, permits2) = lease2.into_transport_parts();
+    drop(permits2);
+    let parsed2: Value = serde_json::from_slice(&body2).expect("body2");
+    assert_eq!(parsed2["max_tokens"], 512);
+
+    // Byte estimate is enforced when context_admission != Skip.
+    let huge_prompt = "x".repeat(usize::try_from(config.context_window * 3).expect("usize"));
+    let oversized = GatewayRequest::parse_for_protocol(
+        &serde_json::to_vec(&json!({
+            "model": "worker",
+            "max_tokens": 100,
+            "messages": [{"role": "user", "content": huge_prompt}]
+        }))
+        .expect("json"),
+        InboundProtocol::AnthropicMessages,
+    )
+    .expect("oversized");
+    assert_eq!(
+        pool.try_admit(&oversized).await.expect("outcome").state(),
+        PoolAdmissionState::ContextOverflow
+    );
+
+    // When context_admission == Skip, input token estimate is 0 so large body fits.
+    config.context_admission = ContextAdmissionMode::Skip;
+    let skip_pool = LlamaCppPool::new(&config, &EmptyEnvironment).expect("skip pool");
+    assert_eq!(
+        skip_pool
+            .try_admit(&oversized)
+            .await
+            .expect("skip outcome")
+            .state(),
+        PoolAdmissionState::Ready
+    );
+}

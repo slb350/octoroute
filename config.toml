@@ -49,7 +49,6 @@ timeout_ms = 1800000
 queue_timeout_ms = 0
 max_queue_depth = 64
 capabilities = ["chat", "stream", "tools", "structured_output", "reasoning"]
-strategy = "least_loaded"
 default_reasoning_effort = "medium"
 
 [[fabric.local_pools.members]]
@@ -87,7 +86,6 @@ context_safety_tokens = 4096
 default_max_output_tokens = 32768
 timeout_ms = 1800000
 capabilities = ["chat", "stream", "tools", "structured_output", "image_input", "reasoning"]
-strategy = "least_loaded"
 default_reasoning_effort = "xhigh"
 
 [[fabric.local_pools.members]]
@@ -151,6 +149,7 @@ max_active_sessions = 4
 timeout_ms = 1800000
 temperature = 0.2
 profile = "open_router_auto"
+# cost_tier = "low" # optional: low | medium | high | max
 
 # Direct OpenAI API use is optional and separately metered.
 [[fabric.providers]]

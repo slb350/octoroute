@@ -57,10 +57,14 @@ octoroute_fabric_target_active_sessions{target="pool:workers"} 0
 to cloud. `octoroute_fabric_routing_duration_seconds` measures admission work
 for one route step, excluding its upstream call.
 `octoroute_fabric_unknown_upstream_types_total` counts skipped upstream content
-blocks, events, and deltas. `octoroute_fabric_tokens_total` accumulates
-stream-tapped and lease-reported `input`, `output`, `cache_read`, and
-`cache_write` token counts per validated target. The quota, cooldown, and active
-session gauges are rendered directly from the embedded SQLite WAL state store.
+blocks, events, and deltas. `octoroute_fabric_tokens_total` accumulates stream-tapped and lease-reported
+`input`, `output`, `cache_read`, and `cache_write` token counts per validated
+target. Counters and routing histogram buckets stay monotonic across atomic
+configuration reloads (`SIGHUP` / `POST /v1/admin/reload`). The quota, cooldown,
+and active session gauges are rendered directly from the embedded SQLite WAL
+state store (`octoroute_fabric_provider_cooldown_active` clears immediately
+when an admin runs `DELETE /v1/providers/{name}/cooldown` or `octoroute
+cooldown clear <provider>`).
 
 Labels come strictly from validated configuration names and closed enums.
 Session IDs, job IDs, prompts, credentials, and raw provider errors never become
@@ -72,9 +76,10 @@ Prometheus labels.
   window, squeeze cap, cooldown, override, and warm loaded-model view (also
   queried via `octoroute budget`, pretty JSON by default or compact with
   `--json`).
-- `GET /v1/usage` (`orchestrator`+) aggregates persisted token counts and
-  latencies from SQLite filtered by `client`, `job_id`, `lease_id`, `target`,
-  and `since`.
+- `GET /v1/usage` (`orchestrator`+) aggregates persisted token counts,
+  `requests`, `error_requests`, and latencies from SQLite filtered by `client`,
+  `route`, `job_id`, `lease_id`, `target`, `since`, and `until` (also queried
+  via `octoroute usage`).
 
 ## Liveness and readiness
 

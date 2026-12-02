@@ -426,3 +426,147 @@ async fn translated_anthropic_error_preserves_safe_headers_without_duplicating_c
         Some("application/json")
     );
 }
+
+#[tokio::test]
+async fn local_transport_uses_lease_client_and_sends_anthropic_headers_only_for_messages() {
+    use super::local_pool_tests::{EmptyEnvironment, mount_probes_ready, single_member_pool};
+    use super::{LlamaCppPool, LocalCapability, local_pool::LocalAdmitOptions};
+    use crate::gateway::request::{GatewayRequest, InboundProtocol};
+    use wiremock::matchers::{method, path};
+
+    let server = MockServer::start().await;
+    mount_probes_ready(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions/input_tokens"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"input_tokens": 10})))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "msg_1"})))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "chat_1"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut config = single_member_pool(&server);
+    config.capabilities.insert(LocalCapability::Messages);
+    let pool = LlamaCppPool::new(&config, &EmptyEnvironment).expect("pool");
+
+    // Deliberately pass a proxy-broken / unused client as `_local_client` to prove
+    // FabricTransport::local uses the live `client` carried on `PoolLease`.
+    let unused_client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all("http://127.0.0.1:1").expect("proxy"))
+        .build()
+        .expect("client");
+    let transport = FabricTransport::with_clients(unused_client, shared_http_client());
+
+    let msg_req = GatewayRequest::parse_for_protocol(
+        &serde_json::to_vec(&json!({
+            "model": "worker",
+            "max_tokens": 128,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .expect("json"),
+        InboundProtocol::AnthropicMessages,
+    )
+    .expect("msg req");
+    let msg_lease = pool
+        .try_admit_with_options(
+            &msg_req,
+            LocalAdmitOptions {
+                anthropic_beta: Some("beta-1,beta-2"),
+                ..LocalAdmitOptions::default()
+            },
+        )
+        .await
+        .expect("admit")
+        .into_lease()
+        .expect("lease");
+    let msg_resp = transport.local(msg_lease).await.expect("local messages");
+    assert_eq!(msg_resp.status(), 200);
+    drop(msg_resp);
+
+    // AnthropicMessages without anthropic-beta must omit anthropic-beta while keeping anthropic-version.
+    let msg_no_beta_lease = pool
+        .try_admit(&msg_req)
+        .await
+        .expect("admit")
+        .into_lease()
+        .expect("lease");
+    let msg_no_beta_resp = transport
+        .local(msg_no_beta_lease)
+        .await
+        .expect("local messages no beta");
+    assert_eq!(msg_no_beta_resp.status(), 200);
+    drop(msg_no_beta_resp);
+
+    // ChatCompletions must hit /v1/chat/completions without anthropic-version or anthropic-beta.
+    let chat_req = GatewayRequest::parse(
+        &serde_json::to_vec(&json!({
+            "model": "worker",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .expect("json"),
+    )
+    .expect("chat req");
+    let chat_lease = pool
+        .try_admit_with_options(
+            &chat_req,
+            LocalAdmitOptions {
+                anthropic_beta: Some("should-not-leak"),
+                ..LocalAdmitOptions::default()
+            },
+        )
+        .await
+        .expect("admit")
+        .into_lease()
+        .expect("lease");
+    let chat_resp = transport.local(chat_lease).await.expect("local chat");
+    assert_eq!(chat_resp.status(), 200);
+    drop(chat_resp);
+
+    // Ensure /v1/messages received anthropic-version & optional anthropic-beta, while
+    // /v1/chat/completions never received either header.
+    let recorded = server.received_requests().await.expect("recorded");
+    let msg_requests = recorded
+        .iter()
+        .filter(|req| req.url.path() == "/v1/messages")
+        .collect::<Vec<_>>();
+    assert_eq!(msg_requests.len(), 2);
+    assert_eq!(
+        msg_requests[0]
+            .headers
+            .get("anthropic-version")
+            .and_then(|v| v.to_str().ok()),
+        Some("2023-06-01")
+    );
+    assert_eq!(
+        msg_requests[0]
+            .headers
+            .get("anthropic-beta")
+            .and_then(|v| v.to_str().ok()),
+        Some("beta-1,beta-2")
+    );
+    assert_eq!(
+        msg_requests[1]
+            .headers
+            .get("anthropic-version")
+            .and_then(|v| v.to_str().ok()),
+        Some("2023-06-01")
+    );
+    assert!(!msg_requests[1].headers.contains_key("anthropic-beta"));
+
+    let chat_requests = recorded
+        .iter()
+        .filter(|req| req.url.path() == "/v1/chat/completions")
+        .collect::<Vec<_>>();
+    assert_eq!(chat_requests.len(), 1);
+    assert!(!chat_requests[0].headers.contains_key("anthropic-version"));
+    assert!(!chat_requests[0].headers.contains_key("anthropic-beta"));
+}

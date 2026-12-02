@@ -18,16 +18,6 @@ pub(super) fn reject_unsupported_request_fields(
                     .as_array()
                     .is_none_or(|values| values.iter().any(|value| value.as_str() != Some("text")))
             })
-        || source
-            .get("response_format")
-            .filter(|value| !value.is_null())
-            .is_some_and(|value| {
-                value
-                    .as_object()
-                    .and_then(|value| value.get("type"))
-                    .and_then(Value::as_str)
-                    != Some("text")
-            })
     {
         return Err(AnthropicAdapterError::Incompatible("request feature"));
     }
@@ -71,6 +61,81 @@ pub(super) fn reject_unknown_keys(
     Ok(())
 }
 
+/// Validate `response_format` and translate `json_schema` into Anthropic's
+/// `output_config`.
+///
+/// Anthropic `output_config.format` enforces strict schema decoding natively, so
+/// `strict: true` or omitted/`null` maps cleanly while `strict: false` requests
+/// non-strict decoding that cannot be guaranteed and fails closed.
+pub(super) fn extract_output_config(
+    source: &Map<String, Value>,
+) -> Result<Option<Value>, AnthropicAdapterError> {
+    let Some(response_format) = source
+        .get("response_format")
+        .filter(|value| !value.is_null())
+    else {
+        return Ok(None);
+    };
+    let format_obj = response_format
+        .as_object()
+        .ok_or(AnthropicAdapterError::Incompatible("response_format"))?;
+    match format_obj.get("type").and_then(Value::as_str) {
+        Some("text") => {
+            reject_unknown_keys(format_obj, &["type"], "response_format field")?;
+            Ok(None)
+        }
+        Some("json_schema") => {
+            reject_unknown_keys(
+                format_obj,
+                &["type", "json_schema"],
+                "response_format field",
+            )?;
+            let js_obj = format_obj
+                .get("json_schema")
+                .and_then(Value::as_object)
+                .ok_or(AnthropicAdapterError::Incompatible(
+                    "response_format json_schema",
+                ))?;
+            reject_unknown_keys(
+                js_obj,
+                &["name", "description", "schema", "strict"],
+                "json_schema field",
+            )?;
+            let _name = js_obj
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+                .ok_or(AnthropicAdapterError::Incompatible("json_schema name"))?;
+            if js_obj
+                .get("description")
+                .filter(|value| !value.is_null())
+                .is_some_and(|value| !value.is_string())
+            {
+                return Err(AnthropicAdapterError::Incompatible(
+                    "json_schema description",
+                ));
+            }
+            match js_obj.get("strict").filter(|value| !value.is_null()) {
+                None | Some(Value::Bool(true)) => {}
+                Some(_) => {
+                    return Err(AnthropicAdapterError::Incompatible("json_schema strict"));
+                }
+            }
+            let schema = js_obj
+                .get("schema")
+                .filter(|value| value.is_object())
+                .ok_or(AnthropicAdapterError::Incompatible("json_schema schema"))?;
+            Ok(Some(serde_json::json!({
+                "format": {
+                    "type": "json_schema",
+                    "schema": schema.clone(),
+                }
+            })))
+        }
+        _ => Err(AnthropicAdapterError::Incompatible("response_format")),
+    }
+}
+
 /// Every OpenAI request field this adapter understands.
 ///
 /// An allowlist, deliberately. The contract is that a feature without a
@@ -81,7 +146,7 @@ pub(super) fn reject_unknown_keys(
 ///
 /// Adding a field here is a claim that `build_request` reads it, or that
 /// dropping it cannot change what the caller receives.
-const MAPPED_OPEN_AI_FIELDS: [&str; 17] = [
+const MAPPED_OPEN_AI_FIELDS: [&str; 18] = [
     // Translated into the Anthropic request.
     "model",
     "messages",
@@ -92,6 +157,7 @@ const MAPPED_OPEN_AI_FIELDS: [&str; 17] = [
     "stop",
     "tools",
     "tool_choice",
+    "parallel_tool_calls",
     "reasoning_effort",
     "reasoning",
     "temperature",

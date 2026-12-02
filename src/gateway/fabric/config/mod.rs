@@ -23,6 +23,8 @@ pub const FABRIC_CONFIG_VERSION: i64 = 4;
 #[serde(rename_all = "snake_case")]
 pub enum LocalCapability {
     Chat,
+    #[serde(rename = "messages")]
+    Messages,
     Stream,
     Tools,
     StructuredOutput,
@@ -115,6 +117,13 @@ pub enum LocalProbeMode {
     OpenAiCompatible,
 }
 
+impl LocalProbeMode {
+    /// Whether this probe mode checks an optional generic `/v1/status` endpoint by default.
+    pub const fn uses_generic_status(self) -> bool {
+        matches!(self, Self::Strata | Self::Omlx)
+    }
+}
+
 /// How local context windows are checked before dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -177,7 +186,7 @@ pub struct LocalMemberConfig {
     pub priority: u16,
 }
 
-/// Selection strategy for a local pool.
+/// Legacy selection strategy for a local pool (retained as a no-op for `config_version = 4` compatibility).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PoolStrategy {
@@ -255,7 +264,30 @@ pub struct ProviderConfig {
     pub temperature: Option<f64>,
     pub max_tokens: Option<u32>,
     pub profile: ProviderProfile,
+    pub cost_tier: Option<OpenRouterCostTier>,
     pub quota: ProviderQuotaConfig,
+}
+
+/// Cost tier hint for an `open_router_auto` provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenRouterCostTier {
+    Low,
+    Medium,
+    High,
+    Max,
+}
+
+impl OpenRouterCostTier {
+    /// Wire-format string representation of this cost tier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Max => "max",
+        }
+    }
 }
 
 /// The runtime-specific half of a provider, as the validator enforces it.

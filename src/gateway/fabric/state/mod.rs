@@ -5,11 +5,15 @@ mod quota;
 mod usage;
 
 #[cfg(test)]
+mod leases_tests;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod usage_tests;
 
+pub use leases::LeaseMode;
 pub(crate) use leases::{
-    LeaseAcquireError, LeaseMode, LeaseRecord, LeaseReleaseReport, NewLeaseRequest,
-    RebindLeaseTarget,
+    LeaseAcquireError, LeaseRecord, LeaseReleaseReport, NewLeaseRequest, RebindLeaseTarget,
 };
 pub(crate) use quota::{
     ControlStateCache, CooldownRecord, OverrideRecord, QuotaWindowRecord, SetOverrideRequest,

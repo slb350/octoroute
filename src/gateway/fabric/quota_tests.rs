@@ -29,6 +29,7 @@ fn provider_with_weekly(on_stale: QuotaStalePolicy) -> ProviderConfig {
         temperature: None,
         max_tokens: None,
         profile: ProviderProfile::Passthrough,
+        cost_tier: None,
         quota: ProviderQuotaConfig {
             command: None,
             poll_interval_s: 300,

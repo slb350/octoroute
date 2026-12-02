@@ -44,7 +44,9 @@ role = "admin"
 
 Every client key lives in the environment or optional `.env` beside
 `config.toml` (never inline in TOML). `state_db` accepts a file path (WAL mode)
-or `":memory:"` for ephemeral runs.
+or `":memory:"` for ephemeral runs. `usage_retention_days` prunes both
+`usage_events` and inactive (released or expired) `leases` rows in bounded
+batches.
 
 ## Shared hardware resource groups
 
@@ -80,8 +82,7 @@ token_count_timeout_ms = 15000
 # first_byte_timeout_ms = 30000
 queue_timeout_ms = 0            # 0 = fail-fast; >0 = priority-queued wait
 max_queue_depth = 64
-capabilities = ["chat", "stream", "tools", "structured_output", "reasoning"]
-strategy = "least_loaded"
+capabilities = ["chat", "stream", "tools", "structured_output", "reasoning"] # add "messages" for native /v1/messages
 default_reasoning_effort = "medium"
 
 [[fabric.local_pools.members]]
@@ -93,6 +94,14 @@ max_in_flight = 1
 max_active_sessions = 2
 priority = 100
 ```
+
+Pools must declare at least `"chat"` or `"messages"` in `capabilities`:
+`"messages"` enables native `POST /v1/messages` routing directly to the pool's
+`/v1/messages` endpoint (supplying `default_max_output_tokens` when `max_tokens`
+is omitted). Per-member `max_active_sessions` is enforced atomically in SQLite
+both for proxied requests and explicit `POST /v1/leases`. `strategy` is an
+optional legacy no-op retained only for `config_version = 4` backward
+compatibility.
 
 Local member URLs may use HTTP or HTTPS (with optional
 `server.local_ca_cert_path`) and may use hostnames (e.g. `https://ai-1.ts.net`),
@@ -124,6 +133,7 @@ readiness_timeout_ms = 30000
 # reasoning_effort = "high"
 # temperature = 0.2
 # profile = "open_router_auto"  # open_ai only; or "opencode_go" for OpenCode Go HTTP providers
+# cost_tier = "low"             # open_router_auto only: low | medium | high | max (default "low")
 
 # Optional quota poller & hysteresis/squeeze windows
 # quota_command = ["/usr/local/bin/check-kimi-quota"]
@@ -141,13 +151,19 @@ squeeze = [
 ]
 ```
 
-Setting `profile = "opencode_go"` on an HTTP provider requires a validated
-per-conversation session ID (`X-Octoroute-Session` or fallback
-`x-opencode-session`) before taking a permit or resolving credentials, fails
-closed as `incompatible` when no session ID is present (so multi-step routes
-with `"incompatible"` in `fallback_on` fall forward cleanly), and forwards that
-ID upstream in `x-opencode-session`. All pooled cloud HTTP requests and
-readiness probes send `User-Agent: octoroute/<version>`.
+Setting `profile = "open_router_auto"` enforces the server-owned `auto-router`
+plugin policy with optional `cost_tier` (`low` | `medium` | `high` | `max`,
+defaulting to `"low"`); setting `cost_tier` on any other profile or provider
+kind fails validation. Setting `profile = "opencode_go"` on an HTTP provider
+requires a validated per-conversation session ID (`X-Octoroute-Session` or
+fallback `x-opencode-session`) before taking a permit or resolving credentials,
+fails closed as `incompatible` when no session ID is present (so multi-step
+routes with `"incompatible"` in `fallback_on` fall forward cleanly), and
+forwards that ID upstream in `x-opencode-session`. On `open_ai_responses`
+providers, configured `reasoning_effort`, `temperature`, and `max_tokens`
+defaults map to `reasoning.effort`, `temperature`, and `max_output_tokens` when
+omitted by the caller. All pooled cloud HTTP requests and readiness probes send
+`User-Agent: octoroute/<version>`.
 
 ### Codex CLI (`kind = "codex_cli"`)
 

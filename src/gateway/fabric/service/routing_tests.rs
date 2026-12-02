@@ -73,6 +73,7 @@ async fn concurrent_turn_one_races_touch_guard_and_replica_rebind_are_exact() {
     workers.members[0].base_url = reqwest::Url::parse(&m0.uri()).expect("m0");
     workers.members[1].base_url = reqwest::Url::parse(&m1.uri()).expect("m1");
     workers.members[1].resource_group = Some("supervisor-host".to_string());
+    workers.members[1].max_active_sessions = 20;
     if let ProviderRuntimeConfig::Http { endpoint, .. } =
         &mut cfg.providers.get_mut("zai").expect("zai").runtime
     {
@@ -103,6 +104,7 @@ async fn concurrent_turn_one_races_touch_guard_and_replica_rebind_are_exact() {
             now_secs: now,
             ttl_secs: ttl,
             target_max_sessions: 4,
+            member_max_sessions: None,
             group_max_sessions: None,
         })
         .expect("rep-1");
@@ -151,6 +153,7 @@ async fn concurrent_turn_one_races_touch_guard_and_replica_rebind_are_exact() {
                 now_secs: created,
                 ttl_secs: lease_ttl,
                 target_max_sessions: 10,
+                member_max_sessions: None,
                 group_max_sessions: None,
             })
             .expect("seed touch lease");
@@ -226,6 +229,7 @@ async fn concurrent_turn_one_races_touch_guard_and_replica_rebind_are_exact() {
                 now_secs: now,
                 ttl_secs: 600,
                 target_max_sessions: 20,
+                member_max_sessions: None,
                 group_max_sessions: None,
             })
             .expect("seed local race");
@@ -283,6 +287,7 @@ async fn concurrent_turn_one_races_touch_guard_and_replica_rebind_are_exact() {
                 now_secs: now,
                 ttl_secs: 600,
                 target_max_sessions: 20,
+                member_max_sessions: None,
                 group_max_sessions: None,
             })
             .expect("seed provider race");

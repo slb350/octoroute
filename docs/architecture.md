@@ -7,7 +7,7 @@ store and atomic configuration reload.
 ```text
 Inference clients (/v1/chat/completions, /v1/messages, /v1/responses)
 Orchestrators & CLI (/v1/leases*, /v1/budget, /v1/usage, /v1/providers/*/quota)
-Operators (/v1/providers/*/override, /v1/admin/reload, SIGHUP, /metrics)
+Operators (/v1/providers/*/override|cooldown, /v1/admin/reload, SIGHUP, /metrics)
           |
    scoped static auth + per-client RPM + inbound permit
           |
@@ -39,40 +39,52 @@ binding the listener or applying an atomic reload (`SIGHUP` or
 The parser denies unknown fields and omits raw source values from errors.
 Atomic reload builds a fresh `LiveRuntime` and swaps it under an `RwLock` while
 preserving active SQLite leases, quotas, cooldowns, overrides, usage rows, and
-in-flight streams.
+in-flight streams. Reload continuity also keeps monotonic `FabricMetrics`
+counters and routing histograms, carries warm `loaded_model` state across
+reloads for `resource_groups` with `prefer_loaded_model = true`, and attaches
+the live local HTTP `Client` directly to each `PoolLease` so in-flight local
+requests remain unaffected by runtime swaps.
 
 ## Persistent SQLite state (`state/`)
 
 One embedded SQLite database in WAL mode (`server.state_db`, default
 `octoroute-state.sqlite`, or `:memory:` for tests) persists:
 
-- `leases`: explicit (`POST /v1/leases`) and implicit (`X-Octoroute-Session` or
-  fallback `x-opencode-session`) pinned lanes with atomic per-target and
-  per-resource-group concurrency checks;
+- `leases`: explicit (`POST /v1/leases`, with optional `protocol` and `mode`)
+  and implicit (`X-Octoroute-Session` or fallback `x-opencode-session`) pinned
+  lanes with atomic per-target, per-member (`max_active_sessions`), and
+  per-resource-group concurrency checks; inactive (released or expired) rows
+  older than `server.usage_retention_days` are pruned in bounded batches;
 - `quota_snapshots`: multi-window observed subscription usage (`used_pct`,
   `resets_at`, `source`, `observed_at`) from `quota.command` pollers or
   `PUT /v1/providers/{name}/quota`;
 - `cooldowns`: reactive 429 cooldown windows (`Retry-After` /
-  `x-ratelimit-reset-*` or bounded exponential backoff);
+  `x-ratelimit-reset-*` or bounded exponential backoff), clearable early by an
+  admin via `DELETE /v1/providers/{name}/cooldown`;
 - `overrides`: TTL-bounded or `until_reset` admin drain/cap overrides;
 - `usage_events`: passive stream-tapped and lease-reported token totals
-  (never prompts or completion text), pruned by `server.usage_retention_days`.
+  (never prompts or completion text), queried with `route`/`until` filters and
+  `error_requests` counts, and pruned by `server.usage_retention_days`.
 
 ## Request boundary & multi-protocol data plane
 
 `GatewayRequest` retains the parsed JSON object across three protocols:
 
 - `POST /v1/chat/completions`: OpenAI Chat Completions to local pools, OpenAI
-  HTTP, Anthropic (translated), or Codex CLI;
+  HTTP, Anthropic (translated, including `parallel_tool_calls` and
+  `response_format: json_schema`), or Codex CLI;
 - `POST /v1/messages`: native Anthropic Messages passthrough (accepts
   `Authorization: Bearer` or `x-api-key`, preserves `cache_control` and
-  `thinking`, patches `model` and default `max_tokens`);
-- `POST /v1/responses`: native OpenAI Responses passthrough (patches `model`).
+  `thinking`, validates and forwards `anthropic-beta`, patches `model` and
+  default `max_tokens`) to `protocol = "anthropic"` providers or local pools
+  declaring `"messages"` capability;
+- `POST /v1/responses`: native OpenAI Responses passthrough (patches `model` and
+  applies configured provider defaults when omitted).
 
 Virtual routing is deterministic. Octoroute never classifies prompt text to
 choose a model or role; clients name a route and optional headers
 (`X-Octoroute-Privacy`, `X-Octoroute-Session`, `X-Octoroute-Job`,
-`X-Octoroute-Exclude-Targets`).
+`X-Octoroute-Exclude-Targets` / `X-Octoroute-Exclude`, `anthropic-beta`).
 
 ## Local pool runtime & shared resource groups
 

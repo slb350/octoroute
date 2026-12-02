@@ -1,7 +1,10 @@
 //! Minimally parsed, schema-preserving chat-completion requests.
 
+mod features;
+
 use crate::gateway::fabric::LocalCapability;
 use bytes::Bytes;
+use features::infer_features;
 use serde::{Serialize, Serializer, ser::SerializeMap as _};
 use serde_json::{Map, Value};
 use std::{collections::BTreeSet, sync::OnceLock};
@@ -139,7 +142,8 @@ impl GatewayRequest {
 
     /// Features which constrain local eligibility.
     pub fn features(&self) -> &BTreeSet<RequestFeature> {
-        self.features.get_or_init(|| infer_features(&self.body))
+        self.features
+            .get_or_init(|| infer_features(self.protocol, &self.body))
     }
 
     /// Resolve the output-token reservation used for local context admission.
@@ -198,6 +202,24 @@ impl GatewayRequest {
     /// Serialize one destination-specific body for reuse across local probes and dispatch.
     pub fn body_bytes_for_model(&self, model: &str) -> Result<Bytes, GatewayRequestError> {
         self.body_bytes_for_model_with_overrides(model, &[])
+    }
+
+    /// Serialize the validated request with `"model"` replaced and `"max_tokens"`
+    /// populated from `default_max_tokens` when omitted or null.
+    pub(crate) fn body_bytes_for_model_with_max_tokens_default(
+        &self,
+        model: &str,
+        default_max_tokens: Option<u32>,
+    ) -> Result<Bytes, GatewayRequestError> {
+        if let Some(default_max) = default_max_tokens
+            && self.body.get("max_tokens").is_none_or(Value::is_null)
+        {
+            return self.body_bytes_for_model_with_overrides(
+                model,
+                &[("max_tokens", FieldOverride::U32(default_max))],
+            );
+        }
+        self.body_bytes_for_model(model)
     }
 
     /// Serialize a local body, supplying the pool reasoning default only when
@@ -280,177 +302,6 @@ pub enum GatewayRequestError {
     /// A validated JSON value could not be serialized for an upstream.
     #[error("could not serialize the validated request body")]
     Serialization,
-}
-
-fn infer_features(body: &Map<String, Value>) -> BTreeSet<RequestFeature> {
-    let mut features = BTreeSet::from([RequestFeature::Capability(LocalCapability::Chat)]);
-
-    if body.get("stream").and_then(Value::as_bool).unwrap_or(false) {
-        features.insert(RequestFeature::Capability(LocalCapability::Stream));
-    }
-    if nonempty_array(body.get("tools")) || present(body.get("tool_choice")) {
-        features.insert(RequestFeature::Capability(LocalCapability::Tools));
-    }
-    if body
-        .get("response_format")
-        .and_then(Value::as_object)
-        .and_then(|format| format.get("type"))
-        .and_then(Value::as_str)
-        .is_some_and(|kind| kind != "text")
-    {
-        features.insert(RequestFeature::Capability(
-            LocalCapability::StructuredOutput,
-        ));
-    }
-    if ["reasoning", "reasoning_effort", "include_reasoning"]
-        .iter()
-        .any(|field| present(body.get(*field)))
-    {
-        features.insert(RequestFeature::Capability(LocalCapability::Reasoning));
-    }
-    if nonempty_array(body.get("plugins")) {
-        features.insert(RequestFeature::OpenRouterPlugins);
-    }
-    if body
-        .get("modalities")
-        .and_then(Value::as_array)
-        .is_some_and(|modalities| {
-            modalities
-                .iter()
-                .any(|modality| modality.as_str().is_some_and(|value| value != "text"))
-        })
-    {
-        features.insert(RequestFeature::NonTextOutput);
-    }
-
-    if let Some(messages) = body.get("messages").and_then(Value::as_array) {
-        infer_message_features(messages, &mut features);
-    }
-
-    features
-}
-
-fn infer_message_features(messages: &[Value], features: &mut BTreeSet<RequestFeature>) {
-    for message in messages {
-        let Some(message) = message.as_object() else {
-            features.insert(RequestFeature::UnsupportedContent);
-            continue;
-        };
-        let Some(role) = message
-            .get("role")
-            .and_then(Value::as_str)
-            .filter(|role| !role.is_empty())
-        else {
-            features.insert(RequestFeature::UnsupportedContent);
-            continue;
-        };
-        if !matches!(role, "developer" | "system" | "user" | "assistant" | "tool") {
-            features.insert(RequestFeature::UnsupportedContent);
-        }
-
-        let has_tool_calls = match message.get("tool_calls") {
-            None | Some(Value::Null) => false,
-            Some(Value::Array(calls)) if !calls.is_empty() => {
-                features.insert(RequestFeature::Capability(LocalCapability::Tools));
-                if !calls.iter().all(|call| valid_tool_call_id(call).is_some()) {
-                    features.insert(RequestFeature::UnsupportedContent);
-                }
-                true
-            }
-            Some(_) => {
-                features.insert(RequestFeature::UnsupportedContent);
-                true
-            }
-        };
-        if present(message.get("function_call")) {
-            features.insert(RequestFeature::Capability(LocalCapability::Tools));
-            features.insert(RequestFeature::UnsupportedContent);
-        }
-        if role == "tool" {
-            features.insert(RequestFeature::Capability(LocalCapability::Tools));
-            if !message.get("tool_call_id").is_some_and(Value::is_string) {
-                features.insert(RequestFeature::UnsupportedContent);
-            }
-        }
-
-        match message.get("content") {
-            Some(Value::String(_)) => {}
-            Some(Value::Array(blocks)) if !blocks.is_empty() => {
-                for block in blocks {
-                    infer_content_block_feature(block, role, features);
-                }
-            }
-            None | Some(Value::Null) if role == "assistant" && has_tool_calls => {}
-            _ => {
-                features.insert(RequestFeature::UnsupportedContent);
-            }
-        }
-    }
-}
-
-pub(super) fn valid_tool_call_id(call: &Value) -> Option<&str> {
-    let call = call.as_object()?;
-    let id = call.get("id")?.as_str().filter(|id| !id.is_empty())?;
-    if call.get("type")?.as_str()? != "function" {
-        return None;
-    }
-    let function = call.get("function")?.as_object()?;
-    function
-        .get("name")?
-        .as_str()
-        .filter(|name| !name.is_empty())?;
-    function.get("arguments")?.as_str()?;
-    Some(id)
-}
-
-fn infer_content_block_feature(block: &Value, role: &str, features: &mut BTreeSet<RequestFeature>) {
-    let Some(block) = block.as_object() else {
-        features.insert(RequestFeature::UnsupportedContent);
-        return;
-    };
-    let valid_text = || block.get("text").is_some_and(Value::is_string);
-    let valid_media = |field: &str, value_fields: &[&str]| {
-        block
-            .get(field)
-            .and_then(Value::as_object)
-            .is_some_and(|media| {
-                value_fields.iter().any(|field| {
-                    media
-                        .get(*field)
-                        .and_then(Value::as_str)
-                        .is_some_and(|value| !value.is_empty())
-                })
-            })
-    };
-    let capability = match block.get("type").and_then(Value::as_str) {
-        Some("text") if valid_text() => None,
-        Some("image_url") if role == "user" && valid_media("image_url", &["url"]) => {
-            Some(LocalCapability::ImageInput)
-        }
-        Some("input_audio") if role == "user" && valid_media("input_audio", &["data", "url"]) => {
-            Some(LocalCapability::AudioInput)
-        }
-        Some("input_video") if role == "user" && valid_media("input_video", &["data", "url"]) => {
-            Some(LocalCapability::VideoInput)
-        }
-        _ => {
-            features.insert(RequestFeature::UnsupportedContent);
-            return;
-        }
-    };
-    if let Some(capability) = capability {
-        features.insert(RequestFeature::Capability(capability));
-    }
-}
-
-fn present(value: Option<&Value>) -> bool {
-    value.is_some_and(|value| !value.is_null())
-}
-
-fn nonempty_array(value: Option<&Value>) -> bool {
-    value
-        .and_then(Value::as_array)
-        .is_some_and(|values| !values.is_empty())
 }
 
 pub(crate) enum FieldOverride<'a> {
@@ -568,3 +419,6 @@ mod responses_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -1,6 +1,6 @@
 //! Thin HTTP operator client backing Octoroute's CLI control subcommands.
 
-use crate::cli::{Command, LeaseCommand, OverrideCommand, QuotaCommand};
+use crate::cli::{Command, CooldownCommand, LeaseCommand, OverrideCommand, QuotaCommand};
 use crate::gateway::{
     env::{DotenvEnvironment, Environment, ProcessEnvironment},
     fabric::FabricConfig,
@@ -45,6 +45,8 @@ pub async fn run_control_command(
             LeaseCommand::Acquire {
                 route,
                 privacy,
+                protocol,
+                mode,
                 exclude_targets,
                 job,
                 ttl,
@@ -56,6 +58,12 @@ pub async fn run_control_command(
                 });
                 if let Some(p) = privacy {
                     payload["privacy"] = json!(p.replace('-', "_"));
+                }
+                if let Some(proto) = protocol {
+                    payload["protocol"] = json!(proto.replace('-', "_"));
+                }
+                if let Some(m) = mode {
+                    payload["mode"] = json!(m.replace('-', "_"));
                 }
                 if let Some(j) = job {
                     payload["job_id"] = json!(j);
@@ -223,16 +231,37 @@ pub async fn run_control_command(
                 )
             }
         },
+        Command::Cooldown { action } => match action {
+            CooldownCommand::Clear { provider } => {
+                validate_segment("provider", &provider)?;
+                (
+                    Method::DELETE,
+                    vec![
+                        "v1".to_string(),
+                        "providers".to_string(),
+                        provider,
+                        "cooldown".to_string(),
+                    ],
+                    Vec::new(),
+                    None,
+                )
+            }
+        },
         Command::Usage {
             client: filter_client,
+            route,
             job,
             lease,
             target,
             since,
+            until,
         } => {
             let mut params = Vec::new();
             if let Some(c) = filter_client {
                 params.push(("client", c));
+            }
+            if let Some(r) = route {
+                params.push(("route", r));
             }
             if let Some(j) = job {
                 params.push(("job_id", j));
@@ -246,6 +275,9 @@ pub async fn run_control_command(
             if let Some(s) = since {
                 params.push(("since", s));
             }
+            if let Some(u) = until {
+                params.push(("until", u));
+            }
             (
                 Method::GET,
                 vec!["v1".to_string(), "usage".to_string()],
@@ -253,7 +285,9 @@ pub async fn run_control_command(
                 None,
             )
         }
-        Command::Config { .. } => unreachable!("config command is handled directly"),
+        Command::Config { .. } | Command::Check => {
+            unreachable!("local subcommand is handled directly")
+        }
     };
 
     let target_url = build_endpoint_url(&base_url, &segments, &query)?;
@@ -288,13 +322,7 @@ pub async fn run_control_command(
 }
 
 fn validate_segment(label: &str, value: &str) -> Result<(), Box<dyn std::error::Error>> {
-    if value.is_empty()
-        || value.len() > 128
-        || matches!(value, "." | "..")
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-    {
+    if !crate::gateway::fabric::is_bounded_identifier(value) {
         return Err(format!(
             "`{label}` must be 1..=128 ASCII letters, digits, dots, underscores, or hyphens"
         )

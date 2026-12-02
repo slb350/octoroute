@@ -14,7 +14,9 @@ use super::AnthropicAdapterError;
 use crate::gateway::fabric::ProviderConfig;
 use crate::gateway::request::{GatewayRequest, validate_destination_model};
 use bytes::Bytes;
-use fields::{reject_late_system_messages, reject_unsupported_request_fields};
+use fields::{
+    extract_output_config, reject_late_system_messages, reject_unsupported_request_fields,
+};
 use messages::translate_message;
 use params::{
     RequestedThinking, affordable_budget, copy_stop, copy_top_k, copy_unit_interval,
@@ -35,6 +37,7 @@ pub(crate) fn build_request(
     validate_destination_model(&config.model)?;
     let source = request.body();
     reject_unsupported_request_fields(source)?;
+    let output_config = extract_output_config(source)?;
 
     let mut system = Vec::new();
     let mut messages = Vec::new();
@@ -82,6 +85,9 @@ pub(crate) fn build_request(
     }
     copy_stop(source, &mut body)?;
     translate_tools(source, &mut body)?;
+    if let Some(output_config) = output_config {
+        body.insert("output_config".to_string(), output_config);
+    }
 
     // Thinking is opt-in: the caller's reasoning control or the provider's own
     // configuration must ask for it. A route-wide default must not silently

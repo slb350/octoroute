@@ -38,8 +38,8 @@ where
         pinned_member: Option<&str>,
         allow_replica_failover: bool,
     ) -> StepOutcome {
-        // Local pools speak OpenAI Chat Completions only.
-        if request.protocol() != InboundProtocol::ChatCompletions {
+        // Local pools support OpenAI Chat Completions and Anthropic Messages.
+        if request.protocol() == InboundProtocol::OpenAiResponses {
             let state = PoolAdmissionState::Incompatible;
             runtime.metrics.record_pool_rejected(pool_name, state);
             return handle_pool_rejection(
@@ -53,16 +53,37 @@ where
         }
 
         let routing_started = Instant::now();
+        let Some(pool) = runtime.pools.get(pool_name) else {
+            runtime
+                .metrics
+                .record_routing_latency(routing_started.elapsed());
+            let state = PoolAdmissionState::Disabled;
+            runtime.metrics.record_pool_rejected(pool_name, state);
+            return handle_pool_rejection(
+                runtime,
+                plan,
+                pool_name,
+                state,
+                has_more,
+                ctx.request_id,
+            );
+        };
+        let member_counts = if existing_lease.is_none() && ctx.directives.session_id.is_some() {
+            self.store
+                .active_pool_member_counts(pool_name, now_epoch_secs())
+                .ok()
+        } else {
+            None
+        };
         let options = LocalAdmitOptions {
             priority: plan.priority,
             queue_timeout_override: plan.queue_timeout_ms.map(Duration::from_millis),
             pinned_member,
             allow_replica_failover,
+            active_member_sessions: member_counts.as_ref(),
+            anthropic_beta: ctx.directives.anthropic_beta.as_deref(),
         };
-        let admission = match runtime.pools.get(pool_name) {
-            Some(pool) => pool.try_admit_with_options(request, options).await,
-            None => Ok(PoolAdmissionOutcome::Rejected(PoolAdmissionState::Disabled)),
-        };
+        let admission = pool.try_admit_with_options(request, options).await;
         runtime
             .metrics
             .record_routing_latency(routing_started.elapsed());
@@ -132,6 +153,7 @@ where
                 now_secs: now_epoch_secs(),
                 ttl_secs: i64::try_from(runtime.config.server.default_lease_ttl_s).unwrap_or(1_800),
                 target_max_sessions: target_max,
+                member_max_sessions: Some(lease.member_max_active_sessions()),
                 group_max_sessions: group_max,
             };
             match self.store.try_acquire_lease(&req) {
@@ -157,7 +179,11 @@ where
                         ));
                     }
                 }
-                Err(LeaseAcquireError::TargetBusy | LeaseAcquireError::ResourceGroupBusy) => {
+                Err(
+                    LeaseAcquireError::TargetBusy
+                    | LeaseAcquireError::MemberBusy
+                    | LeaseAcquireError::ResourceGroupBusy,
+                ) => {
                     runtime
                         .metrics
                         .record_pool_rejected(pool_name, PoolAdmissionState::Busy);

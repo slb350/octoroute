@@ -144,10 +144,12 @@ where
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct UsageQueryParams {
     client: Option<String>,
+    route: Option<String>,
     job_id: Option<String>,
     lease_id: Option<String>,
     target: Option<String>,
     since: Option<String>,
+    until: Option<String>,
 }
 
 pub(super) async fn usage<T>(
@@ -161,31 +163,47 @@ where
     if let Err(error) = service.check_role(&headers, ClientRole::Orchestrator) {
         return metadata_authorization_error(error);
     }
-    let since = match query.since.as_deref() {
-        Some(raw) => match parse_rfc3339_utc(raw) {
-            Some(ts) => Some(ts),
-            None => {
-                return error_response(
-                    StatusCode::BAD_REQUEST,
-                    "`since` must be a valid RFC 3339 timestamp",
-                    "invalid_request_error",
-                    "invalid_since_timestamp",
-                    &Uuid::new_v4().to_string(),
-                );
-            }
-        },
-        None => None,
-    };
+    let since =
+        match parse_query_timestamp(query.since.as_deref(), "since", "invalid_since_timestamp") {
+            Ok(ts) => ts,
+            Err(response) => return *response,
+        };
+    let until =
+        match parse_query_timestamp(query.until.as_deref(), "until", "invalid_until_timestamp") {
+            Ok(ts) => ts,
+            Err(response) => return *response,
+        };
     match service.query_usage(UsageFilter {
         client: query.client,
+        route: query.route,
         job_id: query.job_id,
         lease_id: query.lease_id,
         target: query.target,
         since,
+        until,
     }) {
         Ok(summary) => Json(summary).into_response(),
         Err(error) => control_error_response(error),
     }
+}
+
+fn parse_query_timestamp(
+    raw: Option<&str>,
+    param: &str,
+    code: &'static str,
+) -> Result<Option<i64>, Box<Response<Body>>> {
+    raw.map(|value| {
+        parse_rfc3339_utc(value).ok_or_else(|| {
+            Box::new(error_response(
+                StatusCode::BAD_REQUEST,
+                &format!("`{param}` must be a valid RFC 3339 timestamp"),
+                "invalid_request_error",
+                code,
+                &Uuid::new_v4().to_string(),
+            ))
+        })
+    })
+    .transpose()
 }
 
 pub(super) async fn push_quota<T>(
@@ -246,6 +264,23 @@ where
         return metadata_authorization_error(error);
     }
     match service.clear_provider_override(&name) {
+        Ok(cleared) => Json(json!({ "provider": name, "cleared": cleared })).into_response(),
+        Err(error) => control_error_response(error),
+    }
+}
+
+pub(super) async fn clear_cooldown<T>(
+    State(service): State<Arc<FabricGatewayService<T>>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Response<Body>
+where
+    T: FabricUpstreamTransport + 'static,
+{
+    if let Err(error) = service.check_role(&headers, ClientRole::Admin) {
+        return metadata_authorization_error(error);
+    }
+    match service.clear_provider_cooldown(&name) {
         Ok(cleared) => Json(json!({ "provider": name, "cleared": cleared })).into_response(),
         Err(error) => control_error_response(error),
     }

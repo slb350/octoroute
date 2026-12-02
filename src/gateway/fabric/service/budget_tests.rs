@@ -206,6 +206,7 @@ async fn budget_snapshot_overrides_staleness_and_control_validations_enforce_exa
                 now_secs: now,
                 ttl_secs: 600,
                 target_max_sessions: 2,
+                member_max_sessions: None,
                 group_max_sessions: None,
             })
             .expect("acquire zai lane");
@@ -253,6 +254,8 @@ async fn budget_snapshot_overrides_staleness_and_control_validations_enforce_exa
     let mk_acq = || AcquireLeasePayload {
         route: "cloud-sota".to_string(),
         privacy: None,
+        protocol: None,
+        mode: None,
         exclude_targets: Vec::new(),
         job_id: None,
         ttl_s: Some(10),

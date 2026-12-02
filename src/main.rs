@@ -7,7 +7,8 @@ use octoroute::{
     gateway::{
         env::{DotenvEnvironment, ProcessEnvironment},
         fabric::{
-            FABRIC_CONFIG_VERSION, FabricConfig, FabricGatewayService, fabric_gateway_app_from_arc,
+            FABRIC_CONFIG_VERSION, FabricConfig, FabricGatewayService, OfflineCheckSummary,
+            check_config_offline, fabric_gateway_app_from_arc,
         },
     },
     telemetry,
@@ -20,6 +21,7 @@ async fn main() -> std::process::ExitCode {
     let config_path = Path::new(&cli.config);
     let result = match cli.command {
         Some(Command::Config { output }) => handle_config_command(output),
+        Some(Command::Check) => handle_check_command(config_path, cli.json),
         Some(control) => {
             run_control_command(
                 config_path,
@@ -43,6 +45,24 @@ async fn main() -> std::process::ExitCode {
             }
             std::process::ExitCode::FAILURE
         }
+    }
+}
+
+fn handle_check_command(config_path: &Path, json: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let summary = check_config_offline(config_path)?;
+    let rendered = format_check_summary(&summary, json)?;
+    println!("{rendered}");
+    Ok(())
+}
+
+fn format_check_summary(
+    summary: &OfflineCheckSummary,
+    json: bool,
+) -> Result<String, serde_json::Error> {
+    if json {
+        serde_json::to_string(summary)
+    } else {
+        serde_json::to_string_pretty(summary)
     }
 }
 
@@ -323,5 +343,46 @@ mod tests {
             task.await.expect("join shutdown waiter").expect("waiter"),
             "a server still draining after the grace period must time out"
         );
+    }
+
+    #[test]
+    fn format_check_summary_switches_between_compact_and_pretty_json() {
+        let summary = OfflineCheckSummary {
+            status: "ok",
+            config_version: 4,
+            clients: 1,
+            pools: 2,
+            providers: 3,
+            routes: 4,
+        };
+        let compact = format_check_summary(&summary, true).expect("compact json");
+        assert!(
+            !compact.contains('\n'),
+            "compact must be single-line: {compact}"
+        );
+        let pretty = format_check_summary(&summary, false).expect("pretty json");
+        assert!(pretty.contains('\n'), "pretty must be multi-line: {pretty}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&compact).expect("compact val"),
+            serde_json::from_str::<serde_json::Value>(&pretty).expect("pretty val"),
+        );
+    }
+
+    #[test]
+    fn handle_check_command_validates_config_and_surfaces_errors() {
+        let directory = TempDir::new().expect("temporary directory");
+        let config_path = directory.path().join("octoroute.toml");
+        fs::write(&config_path, generate_config_template()).expect("write template");
+
+        // Missing OCTOROUTE_API_KEY must fail cleanly.
+        assert!(handle_check_command(&config_path, false).is_err());
+
+        fs::write(
+            directory.path().join(".env"),
+            "OCTOROUTE_API_KEY=unit-check-secret\n",
+        )
+        .expect("write .env");
+        handle_check_command(&config_path, false).expect("valid config succeeds pretty");
+        handle_check_command(&config_path, true).expect("valid config succeeds compact");
     }
 }

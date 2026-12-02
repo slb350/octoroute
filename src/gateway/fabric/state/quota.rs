@@ -287,19 +287,20 @@ impl StateStore {
         Ok(record)
     }
 
-    /// Clear any persisted cooldown row on a successful response (fast no-op when absent).
-    pub(crate) fn clear_cooldown(&self, target_key: &str) -> Result<(), StateStoreError> {
+    /// Clear any persisted cooldown row (fast no-op returning `false` when absent).
+    pub(crate) fn clear_cooldown(&self, target_key: &str) -> Result<bool, StateStoreError> {
         if !self.cache_read().cooldowns.contains_key(target_key) {
-            return Ok(());
+            return Ok(false);
         }
         let conn = self.lock();
-        conn.execute(
-            "DELETE FROM cooldowns WHERE target_key = ?1",
-            params![target_key],
-        )
-        .map_err(StateStoreError::Sqlite)?;
+        let removed = conn
+            .execute(
+                "DELETE FROM cooldowns WHERE target_key = ?1",
+                params![target_key],
+            )
+            .map_err(StateStoreError::Sqlite)?;
         self.cache_write().cooldowns.remove(target_key);
-        Ok(())
+        Ok(removed > 0)
     }
 
     /// Return the active cooldown for `target_key` if it has not yet expired (served from cache).

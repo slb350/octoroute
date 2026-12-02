@@ -3,15 +3,15 @@
 use super::responses::resolve_secret;
 use crate::gateway::{
     auth::{ClientAuthenticator, ResolvedClientCredential},
-    env::Environment,
+    env::{DotenvEnvironment, Environment, ProcessEnvironment},
     fabric::{
-        FabricConfig, FabricConfigError, FabricTransportError, LlamaCppPool,
+        FABRIC_CONFIG_VERSION, FabricConfig, FabricConfigError, FabricTransportError, LlamaCppPool,
         LlamaCppPoolBuildError, PoolAdmissionState, ProviderAdmissionState, ProviderRegistry,
         ProviderRegistryBuildError, RouteTarget,
         codex::ChildEnvironment,
         http_support::{ClientRateLimiters, error_response},
         metrics::FabricMetrics,
-        net_guard::LocalClientBuildError,
+        net_guard::{LocalClientBuildError, build_local_http_client},
         quota::run_quota_command,
         resource_group::ResourceGroupRegistry,
         state::{StateStore, StateStoreError},
@@ -27,7 +27,7 @@ use futures_util::StreamExt;
 use reqwest::Client;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -52,6 +52,68 @@ pub(super) struct LiveRuntime {
     _poller_stop: watch::Sender<bool>,
 }
 
+/// Offline validation summary emitted by `octoroute check`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct OfflineCheckSummary {
+    pub status: &'static str,
+    pub config_version: i64,
+    pub clients: usize,
+    pub pools: usize,
+    pub providers: usize,
+    pub routes: usize,
+}
+
+/// Validate configuration, `.env`/process client secrets, local TLS/CIDR client, and enabled local pools offline.
+pub fn check_config_offline(
+    config_path: &Path,
+) -> Result<OfflineCheckSummary, Box<dyn std::error::Error>> {
+    let input = std::fs::read_to_string(config_path)?;
+    let config = FabricConfig::from_toml(&input)?;
+    let dotenv_path = config_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(".env");
+    let environment = DotenvEnvironment::from_optional_path(&dotenv_path, ProcessEnvironment)?;
+
+    for client in &config.server.clients {
+        resolve_secret(
+            &environment,
+            "server.clients.api_key_env",
+            &client.api_key_env,
+        )?;
+    }
+
+    let local_client = build_local_http_client(
+        config.local_ip_policy(),
+        config.server.local_ca_cert_path.as_deref().map(Path::new),
+    )?;
+    let resource_groups = ResourceGroupRegistry::from_previous(&config.resource_groups, None);
+    for (name, pool_config) in &config.local_pools {
+        if !pool_config.enabled {
+            continue;
+        }
+        LlamaCppPool::with_client_and_groups(
+            pool_config,
+            &environment,
+            local_client.clone(),
+            &resource_groups,
+        )
+        .map_err(|source| FabricGatewayServiceBuildError::Pool {
+            pool: name.clone(),
+            source,
+        })?;
+    }
+
+    Ok(OfflineCheckSummary {
+        status: "ok",
+        config_version: FABRIC_CONFIG_VERSION,
+        clients: config.server.clients.len(),
+        pools: config.local_pools.len(),
+        providers: config.providers.len(),
+        routes: config.routes.len(),
+    })
+}
+
 /// Optional filesystem reload target bound when running from a config file on disk.
 #[derive(Clone)]
 pub(super) struct ReloadSource {
@@ -65,6 +127,7 @@ pub(super) fn build_live_runtime(
     local_client: Client,
     provider_client: Client,
     store: &StateStore,
+    previous: Option<&LiveRuntime>,
 ) -> Result<LiveRuntime, FabricGatewayServiceBuildError> {
     let mut credentials = Vec::with_capacity(config.server.clients.len());
     let mut rpm_pairs = Vec::with_capacity(config.server.clients.len());
@@ -88,7 +151,10 @@ pub(super) fn build_live_runtime(
         });
     }
 
-    let resource_groups = ResourceGroupRegistry::new(&config.resource_groups);
+    let resource_groups = ResourceGroupRegistry::from_previous(
+        &config.resource_groups,
+        previous.map(|p| &p.resource_groups),
+    );
     let mut pools = BTreeMap::new();
     for (name, pool_config) in &config.local_pools {
         if !pool_config.enabled {
@@ -107,7 +173,10 @@ pub(super) fn build_live_runtime(
         pools.insert(name.clone(), pool);
     }
 
-    let metrics = Arc::new(FabricMetrics::new(&config));
+    let metrics = Arc::new(FabricMetrics::from_previous(
+        &config,
+        previous.map(|p| p.metrics.as_ref()),
+    ));
     let providers = ProviderRegistry::new(
         &config.providers,
         environment,
@@ -199,13 +268,18 @@ fn spawn_background_maintenance(
                 _ = ticker.tick() => {
                     let cutoff = now_epoch_secs().saturating_sub(retention_secs);
                     let prune_store = store.clone();
-                    match tokio::task::spawn_blocking(move || prune_store.prune_usage_older_than(cutoff)).await {
+                    match tokio::task::spawn_blocking(move || {
+                        prune_store.prune_usage_older_than(cutoff)?;
+                        prune_store.prune_inactive_leases_older_than(cutoff)
+                    })
+                    .await
+                    {
                         Ok(Ok(_)) => {}
                         Ok(Err(error)) => {
-                            tracing::warn!(%error, "could not prune expired usage ledger rows");
+                            tracing::warn!(%error, "could not prune expired usage or lease rows");
                         }
                         Err(error) => {
-                            tracing::warn!(%error, "usage ledger pruning task failed");
+                            tracing::warn!(%error, "retention pruning task failed");
                         }
                     }
                 }
@@ -374,4 +448,93 @@ pub enum FabricGatewayServiceBuildError {
     ProviderRegistry(#[from] ProviderRegistryBuildError),
     #[error(transparent)]
     Transport(#[from] FabricTransportError),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn check_config_offline_skips_disabled_pools_and_rejects_broken_enabled_pool() {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg_path = dir.path().join("octoroute.toml");
+        std::fs::write(dir.path().join(".env"), "CLIENT_KEY=ok-secret\n").expect("env");
+
+        let make_cfg = |enabled: bool| {
+            format!(
+                r#"
+config_version = 4
+[server]
+host = "127.0.0.1"
+port = 8081
+state_db = "never.sqlite"
+[[server.clients]]
+name = "op"
+api_key_env = "CLIENT_KEY"
+role = "admin"
+[fabric]
+[[fabric.local_pools]]
+name = "workers"
+enabled = {enabled}
+model = "qwen3"
+model_revision = "r1"
+context_window = 32768
+capabilities = ["chat"]
+[[fabric.local_pools.members]]
+name = "w0"
+base_url = "http://127.0.0.1:8000"
+api_key_env = "MISSING_POOL_KEY"
+[routing]
+default_model = "worker"
+[[routing.routes]]
+model = "worker"
+privacy = "local_only"
+[[routing.routes.tiers]]
+targets = ["pool:workers"]
+"#
+            )
+        };
+
+        std::fs::write(&cfg_path, make_cfg(false)).expect("write disabled cfg");
+        let summary = check_config_offline(&cfg_path).expect("disabled pool is skipped");
+        assert_eq!(summary.status, "ok");
+        assert_eq!(summary.config_version, FABRIC_CONFIG_VERSION);
+        assert_eq!(summary.clients, 1);
+        assert_eq!(summary.pools, 1);
+        assert_eq!(summary.providers, 0);
+        assert_eq!(summary.routes, 1);
+
+        std::fs::write(&cfg_path, make_cfg(true)).expect("write enabled cfg");
+        let err = check_config_offline(&cfg_path).expect_err("missing pool secret must fail");
+        assert!(
+            err.to_string().contains("MISSING_POOL_KEY"),
+            "unexpected error: {err}"
+        );
+
+        // Missing client api_key_env fails offline check.
+        let missing_client_cfg = make_cfg(false).replace("CLIENT_KEY", "NO_SUCH_CLIENT_KEY");
+        std::fs::write(&cfg_path, missing_client_cfg).expect("write missing client key cfg");
+        let err = check_config_offline(&cfg_path).expect_err("missing client secret must fail");
+        assert!(
+            err.to_string().contains("NO_SUCH_CLIENT_KEY"),
+            "unexpected error: {err}"
+        );
+
+        // Invalid local_ca_cert_path fails offline check.
+        let nonexistent_ca = dir.path().join("does-not-exist-ca.pem");
+        let bad_ca_cfg = make_cfg(false).replace(
+            "state_db = \"never.sqlite\"",
+            &format!(
+                "state_db = \"never.sqlite\"\nlocal_ca_cert_path = \"{}\"",
+                nonexistent_ca.display()
+            ),
+        );
+        std::fs::write(&cfg_path, bad_ca_cfg).expect("write bad ca cfg");
+        assert!(check_config_offline(&cfg_path).is_err());
+
+        // Invalid TOML fails offline check.
+        std::fs::write(&cfg_path, "not = [valid toml").expect("write invalid toml");
+        assert!(check_config_offline(&cfg_path).is_err());
+    }
 }

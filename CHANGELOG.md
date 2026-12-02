@@ -9,6 +9,77 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.2.0] - 2026-12-01
+
+### Added
+
+- **Local pool native `/v1/messages` routing:** added `LocalCapability::Messages`
+  (`capabilities = [..., "messages"]`) so local pools can serve native
+  `POST /v1/messages` requests directly (supplying `default_max_output_tokens`
+  when `max_tokens` is omitted and bounding input tokens conservatively); local
+  pools now require `"chat"` or `"messages"`.
+- **Validated `anthropic-beta` header passthrough:** `POST /v1/messages`
+  validates, deduplicates, and forwards up to 16 comma-separated bounded ASCII
+  identifiers in `anthropic-beta`, failing closed with `400` on malformed or
+  oversized values.
+- **OpenAI-to-Anthropic `parallel_tool_calls` and `json_schema` translation:**
+  translates `parallel_tool_calls: false` to `tool_choice.disable_parallel_tool_use = true`
+  (defaulting `tool_choice` to `{"type": "auto"}` when omitted, and rejecting
+  `false` when `tools` is absent or `tool_choice` is `"none"`) and maps
+  `response_format: {"type": "json_schema", ...}` to Anthropic
+  `output_config.format` (accepting `strict: true`/omitted/`null` and failing
+  closed on `strict: false`).
+- **OpenAI Responses provider defaults:** `POST /v1/responses` applies
+  configured HTTP provider defaults (`reasoning_effort` -> `reasoning.effort`,
+  `temperature`, `max_tokens` -> `max_output_tokens`) when omitted by the caller.
+- **Configurable OpenRouter Auto `cost_tier`:** added optional `cost_tier`
+  (`low` | `medium` | `high` | `max`, defaulting to `low`) for
+  `profile = "open_router_auto"` providers, rejecting `cost_tier` on all other
+  profiles and provider kinds.
+- **Control-plane and CLI enhancements:** added `octoroute check` for offline
+  configuration/environment validation, `DELETE /v1/providers/{name}/cooldown`
+  (`admin`) and `octoroute cooldown clear <provider>`, optional `protocol` and
+  `mode` parameters on `POST /v1/leases` / `octoroute lease acquire`, and
+  `route` / `until` filters plus `error_requests` aggregation on `GET /v1/usage`
+  / `octoroute usage`.
+
+### Changed
+
+- **Per-member `max_active_sessions` enforcement & selection:** local pool
+  request selection and `POST /v1/leases` enforce per-member
+  `max_active_sessions` atomically in SQLite alongside pool and `resource_group`
+  caps, preferring members with fewer active sessions.
+- **Atomic reload continuity:** live config reloads (`SIGHUP` /
+  `POST /v1/admin/reload`) preserve monotonic Prometheus counters and routing
+  histograms, preserve warm `loaded_model` affinity on `resource_groups` keeping
+  `prefer_loaded_model = true`, and carry the live local HTTP client on
+  `PoolLease`.
+- **Unified target exclusion directive:** `X-Octoroute-Exclude` is accepted as
+  an alias for `X-Octoroute-Exclude-Targets`, and both accept `pool:<name>`,
+  `provider:<name>`, or bare `<provider>` names.
+- **Bounded inactive lease pruning:** periodic retention sweeps prune released
+  and expired `leases` rows older than `server.usage_retention_days` in bounded
+  batches without holding the SQLite lock across batches.
+- **Configuration templates:** removed redundant `strategy = "least_loaded"`
+  no-op lines from `config.toml` and `config.laptop.toml` and added an optional
+  `# cost_tier` hint on `openrouter`.
+
+### Deprecated
+
+- `X-Octoroute-Exclude-Provider` is deprecated in favor of
+  `X-Octoroute-Exclude-Targets` (or `X-Octoroute-Exclude`).
+- `fabric.local_pools.strategy` remains accepted as a legacy no-op for
+  `config_version = 4` compatibility and is omitted from default templates.
+
+### Fixed
+
+- **README drift:** updated `README.md` to document canonical
+  `X-Octoroute-Exclude-Targets` (with `X-Octoroute-Exclude` alias) and align
+  the CI mutation testing description with `AGENTS.md`, `docs/development.md`,
+  and `scripts/mutants_scope.py`.
+- **Local pool type aliases:** exposed `LocalPool` and `LocalPoolBuildError`
+  aliases alongside `LlamaCppPool` and `LlamaCppPoolBuildError`.
+
 ## [4.1.0] - 2026-12-01
 
 ### Added

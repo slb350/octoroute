@@ -15,8 +15,8 @@ use targets::{validate_clients, validate_providers, validate_routes};
 use super::{
     ContextAdmissionMode, FABRIC_CONFIG_VERSION, FabricConfig, FabricConfigError,
     FabricObservabilityConfig, FabricServerConfig, FallbackTrigger, LocalCapability,
-    LocalProbeMode, PinPolicy, PoolStrategy, ProviderKind, ProviderProfile, ProviderProtocol,
-    QuotaStalePolicy, ReasoningEffort, RoutePrivacy, TierStrategy,
+    LocalProbeMode, OpenRouterCostTier, PinPolicy, PoolStrategy, ProviderKind, ProviderProfile,
+    ProviderProtocol, QuotaStalePolicy, ReasoningEffort, RoutePrivacy, TierStrategy,
 };
 use crate::gateway::{
     auth::ClientRole,
@@ -272,6 +272,8 @@ pub(super) struct RawProviderConfig {
     pub(super) max_tokens: Option<u32>,
     #[serde(default)]
     pub(super) profile: ProviderProfile,
+    #[serde(default)]
+    pub(super) cost_tier: Option<OpenRouterCostTier>,
     pub(super) executable: Option<String>,
     #[serde(default)]
     pub(super) quota_command: Option<Vec<String>>,

@@ -16,7 +16,7 @@ Client / Orchestrator (pi, Claude Code, OpenCode, Drep)
  /v1/chat/completions  /v1/leases*     /health/live
  /v1/messages          /v1/budget      /health/ready
  /v1/responses         /v1/usage       /metrics
- /v1/models            /v1/providers/*/quota|override
+ /v1/models            /v1/providers/*/quota|override|cooldown
                        /v1/admin/reload (+ SIGHUP)
           \              |              /
    +---------------------+---------------------+
@@ -36,15 +36,22 @@ resolves provider credentials or discloses prompts to cloud targets.
 ## Current runtime
 
 - **Multi-protocol data plane:** `POST /v1/chat/completions` (schema-preserving
-  forwarding plus explicit Anthropic/Codex translation), native passthrough on
-  `POST /v1/messages` (`Authorization: Bearer` or `x-api-key`) and
-  `POST /v1/responses`, plus role/route-filtered `GET /v1/models`.
+  forwarding plus explicit Anthropic translation including `parallel_tool_calls`
+  and `response_format: json_schema`, and Codex translation), native passthrough
+  on `POST /v1/messages` (`Authorization: Bearer` or `x-api-key`, validated
+  `anthropic-beta` passthrough, routed to `anthropic` providers or local pools
+  with `"messages"` capability) and `POST /v1/responses` (with provider
+  defaults), plus role/route-filtered `GET /v1/models`.
 - **Persistent SQLite WAL control plane:** explicit lane leases
-  (`POST/GET/DELETE /v1/leases`, `POST /v1/leases/{id}/heartbeat`), unified
-  budget table (`GET /v1/budget`), zero-prompt token usage summaries
-  (`GET /v1/usage`), external quota pushes (`PUT /v1/providers/{name}/quota`),
-  TTL/until-reset overrides (`PUT/DELETE /v1/providers/{name}/override`), and
-  live config reload (`POST /v1/admin/reload` and `SIGHUP`).
+  (`POST/GET/DELETE /v1/leases` with optional `protocol` and `mode`,
+  `POST /v1/leases/{id}/heartbeat`, per-member `max_active_sessions`, bounded
+  inactive-lease pruning), unified budget table (`GET /v1/budget`), zero-prompt
+  token usage summaries (`GET /v1/usage` with `route`/`until` filters and
+  `error_requests`), external quota pushes (`PUT /v1/providers/{name}/quota`),
+  TTL/until-reset overrides (`PUT/DELETE /v1/providers/{name}/override`),
+  manual cooldown clearing (`DELETE /v1/providers/{name}/cooldown`), and live
+  config reload (`POST /v1/admin/reload` and `SIGHUP`) preserving monotonic
+  counters, warm `loaded_model` affinity, and live local HTTP clients.
 - **Strict session pinning by default:** `pin_policy = "strict"` guarantees
   Turns 2..N of a bound session (`X-Octoroute-Session`, fallback
   `x-opencode-session`, or explicit lease) never silently switch provider or
@@ -58,20 +65,23 @@ resolves provider credentials or discloses prompts to cloud targets.
   with deterministic strategies (`ordered`, `most_headroom`,
   `soonest_reset_headroom`, `least_lanes`), bounded priority wait queues
   (`queue_timeout_ms`, `max_queue_depth`), and per-request exclusions
-  (`X-Octoroute-Exclude`).
+  (`X-Octoroute-Exclude-Targets`, accepting `pool:<name>`, `provider:<name>`, or
+  bare `<provider>` names, with `X-Octoroute-Exclude` as an alias).
 - **Heterogeneous local pools and hardware groups:** pluggable `probe_mode`
   (`llama_cpp`, `strata`, `omlx`, `openai_compatible`), `context_admission`
-  (`exact`, `estimate`, `skip`), shared `resource_groups` for multi-model GPU
-  concurrency and loaded-model affinity, and a connect-time DNS/IP CIDR guard
-  (`trusted_local_cidrs`, optional `local_ca_cert_path`).
+  (`exact`, `estimate`, `skip`), local `/v1/messages` support via
+  `capabilities = [..., "messages"]`, shared `resource_groups` for multi-model
+  GPU concurrency and loaded-model affinity, and a connect-time DNS/IP CIDR
+  guard (`trusted_local_cidrs`, optional `local_ca_cert_path`).
 - **Scoped static clients:** `[[server.clients]]` with `inference`,
   `orchestrator`, and `admin` roles, optional `allowed_routes`, optional forced
   `privacy = "local_only"`, and per-client `requests_per_minute`.
 - **Hybrid fleet support:** OpenAI-compatible HTTP, OpenAI Responses HTTP,
   Anthropic native/translated HTTP, HTTP provider profiles (`open_router_auto`
-  and `opencode_go` with `x-opencode-session` forwarding and
-  `User-Agent: octoroute/<version>`), locked-down one-shot `codex_cli`, and
-  `external_managed` native CLI lanes (`pi` Codex, Claude Code).
+  with optional `cost_tier`: `low` | `medium` | `high` | `max`, and `opencode_go`
+  with `x-opencode-session` forwarding and `User-Agent: octoroute/<version>`),
+  locked-down one-shot `codex_cli`, and `external_managed` native CLI lanes
+  (`pi` Codex, Claude Code).
 - **Zero-prompt passive accounting and bounded Prometheus metrics:** in-memory
   JSON/SSE token tapping, cached bounded provider readiness probes, and
   fixed-label Prometheus exposition.
@@ -130,8 +140,9 @@ the process environment and optional `.env` beside `--config`). Pass `--json`
 for compact raw JSON output.
 
 ```bash
+octoroute check --config config.toml
 octoroute budget
-octoroute lease acquire --route auto-route --job slice-42 --ttl 1800
+octoroute lease acquire --route auto-route --protocol chat_completions --mode proxy --job slice-42 --ttl 1800
 octoroute lease heartbeat <lease-id> --ttl 1800
 octoroute lease list
 octoroute lease get <lease-id>
@@ -140,8 +151,9 @@ octoroute quota push kimi --window weekly --used-pct 42.5 --resets-at 2026-12-06
 octoroute override set kimi --admit-cap 95 --hard-cap 98 --ttl 3600 --reason "pre-reset burst"
 octoroute override set kimi --drain --until-reset
 octoroute override clear kimi
+octoroute cooldown clear kimi
 octoroute reload
-octoroute usage --since 2026-11-29T00:00:00Z
+octoroute usage --route auto-route --since 2026-11-29T00:00:00Z --until 2026-12-02T00:00:00Z
 ```
 
 See [CLI subcommands](docs/api-reference.md#cli-subcommands) for all flags and
@@ -250,6 +262,7 @@ translation and Codex use explicit adapters.
 | `GET /v1/usage` | `orchestrator`+ | Filtered token usage aggregates |
 | `PUT /v1/providers/{name}/quota` | `orchestrator`+ | Push observed quota window percentages and reset times |
 | `PUT/DELETE /v1/providers/{name}/override` | `admin` | Set or clear TTL/until-reset quota overrides |
+| `DELETE /v1/providers/{name}/cooldown` | `admin` | Clear an active reactive 429 cooldown |
 | `POST /v1/admin/reload` | `admin` | Atomically validate and reload configuration (also `SIGHUP`) |
 | `GET /metrics` | `admin` | Bounded Prometheus exposition |
 | `GET /health/live` | None | Process liveness (`config_version: 4`) |
@@ -273,14 +286,19 @@ cargo audit --deny warnings
 ./scripts/mutants-run.sh
 ```
 
-Ordinary CI starts mutation work only when tests are added, modified, deleted,
-or renamed. Inline tests rerun every mutant in their owning source files;
-integration tests, fixtures, snapshots, and ambiguous mappings conservatively
-fall back to the full sweep. Production-only revisions skip mutation. Manual
-dispatch and the monthly run on the fifth day always sweep the complete tree.
-On the following day, the shared `Monthly Mutation Repair` automation repairs
-survivors on a branch and enables auto-merge only after every required check is
-green. The command above remains the explicit local equivalent.
+Ordinary CI inspects the pull-request diff before allocating the mutation
+runner and skips mutation testing on `push` to `main` (eliminating duplicate
+post-merge sweeps). On `pull_request`, changes to non-test production code under
+`src/` run diff-scoped (`--in-diff`), split cleanly between library targets
+(`.cargo/mutants.toml`, `--lib --test gateway`) and `src/main.rs`
+(`.cargo/mutants-bin.toml`, `--bins --test main_process`); unit-test-only PRs
+run `--file` on their owning production file(s), while docs, dependency, and
+cross-cutting test/fixture-only PRs skip mutation testing rather than escalating
+to a full sweep. Manual dispatch and the monthly schedule on the fifth day
+always sweep both the library and binary targets, retaining bounded repair
+reports for the following day's `octoroute-mutation-repair` draft PR.
+`just mutants` (or `./scripts/mutants-run.sh`) remains the explicit local
+equivalent.
 
 The v4 implementation and design contract are tracked in
 [the v4 design](docs/plans/octoroute-v4-session-budget-fabric.md).

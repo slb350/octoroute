@@ -17,19 +17,26 @@ accepted (if both headers are sent they must match).
 
 OpenAI Chat Completions endpoint routed across local pools (llama.cpp, Strata,
 oMLX, generic OpenAI-compatible), OpenAI HTTP providers, Anthropic HTTP
-providers (translated), and one-shot `codex_cli` providers.
+providers (translated, including `parallel_tool_calls` -> `disable_parallel_tool_use`
+and `response_format: {"type": "json_schema", ...}` -> `output_config.format`,
+failing closed on `strict: false`), and one-shot `codex_cli` providers.
 
 ### `POST /v1/messages`
 
 Native Anthropic Messages passthrough. Preserves `system` blocks,
 `cache_control`, `thinking`, and tool definitions verbatim, rewriting only
 `model` (and supplying configured `max_tokens` when omitted) before forwarding
-to `protocol = "anthropic"` providers.
+to `protocol = "anthropic"` providers or local pools whose `capabilities`
+include `"messages"`. Validated `anthropic-beta` header tokens (up to 16
+comma-separated bounded ASCII identifiers) are deduplicated and forwarded
+upstream.
 
 ### `POST /v1/responses`
 
-Native OpenAI Responses passthrough. Rewrites `model` and forwards verbatim to
-`protocol = "open_ai_responses"` providers.
+Native OpenAI Responses passthrough. Rewrites `model`, supplies configured
+provider defaults (`reasoning_effort` -> `reasoning.effort`, `temperature`, and
+`max_tokens` -> `max_output_tokens`) when omitted by the caller, and forwards
+to `protocol = "open_ai_responses"` providers.
 
 ### Request directives
 
@@ -41,17 +48,23 @@ All inference endpoints accept bounded control headers:
 | `X-Octoroute-Session: <id>` | Bind to an active lease from `POST /v1/leases`, or implicitly pin on Turn 1 |
 | `x-opencode-session: <id>` | Fallback session ID when `X-Octoroute-Session` is absent (same 1..=128 bounded identifier rules); forwarded upstream on `profile = "opencode_go"` providers |
 | `X-Octoroute-Job: <id>` | Tag passive SQLite token usage rows for per-job accounting |
-| `X-Octoroute-Exclude-Targets: <csv>` | Exclude `pool:<name>`, `provider:<name>`, or `<provider>` (e.g. no-self-review) |
-| `X-Octoroute-Exclude-Provider: <name>` | Shorthand single-provider exclusion |
+| `X-Octoroute-Exclude-Targets: <csv>` | Exclude `pool:<name>`, `provider:<name>`, or bare `<provider>` (e.g. no-self-review) |
+| `X-Octoroute-Exclude: <csv>` | Alias for `X-Octoroute-Exclude-Targets` (accepts `pool:<name>`, `provider:<name>`, or bare `<provider>`) |
+| `X-Octoroute-Exclude-Provider: <name>` | Deprecated single-provider exclusion shorthand (rejects `pool:` prefixes; prefer `X-Octoroute-Exclude-Targets`) |
+| `anthropic-beta: <csv>` | Native `POST /v1/messages` only: validated, deduplicated Anthropic beta feature tokens (max 16 bounded ASCII identifiers; `400` if invalid) |
 
 ### Local capability & context admission
 
 Local `llama_cpp` pools reserve output tokens using `n_predict` first, then
 `max_completion_tokens`, then `max_tokens` (or `default_max_output_tokens`), and
-query `/v1/chat/completions/input_tokens` when `context_admission = "exact"`.
-Strata, oMLX, and generic local pools default to `context_admission = "estimate"`
-(conservative UTF-8 byte ratio) or `"skip"`. Negative `n_predict` is rejected
-with `400` (`invalid_token_budget`) on local pools.
+query `/v1/chat/completions/input_tokens` when `context_admission = "exact"` on
+chat completions. Pools declaring `"messages"` in `capabilities` accept native
+`POST /v1/messages` directly (supplying `default_max_output_tokens` as
+`max_tokens` when omitted and using conservative byte-ratio input token
+estimation). Strata, oMLX, and generic local pools default to
+`context_admission = "estimate"` (conservative UTF-8 byte ratio) or `"skip"`.
+Negative `n_predict` is rejected with `400` (`invalid_token_budget`) on local
+pools.
 
 ### Success response headers
 
@@ -82,7 +95,7 @@ Errors use the OpenAI-compatible envelope (`{"error":{"message","type","code"}}`
 - `403`: insufficient client role or route outside `allowed_routes` (`route_not_allowed`);
 - `408`: authenticated request body exceeded `server.request_body_timeout_ms`;
 - `409`: `lease_required` (route sets `require_lease = true`), `duplicate_lease_id`,
-  or `session_route_mismatch`;
+  `session_route_mismatch`, or `session_protocol_mismatch`;
 - `413`: request body exceeded `server.max_request_bytes` (or 64 KiB on control routes);
 - `429`: inbound per-client RPM or concurrency limit, `provider_budget_exhausted`,
   `provider_rate_limited`, or `no_budget_eligible_target` (with `Retry-After`
@@ -103,10 +116,13 @@ permitted by the caller's `allowed_routes`.
 ### `POST /v1/leases`
 
 Acquire a persistent pinned lane lease across proxied pools/providers and
-`external_managed` native CLIs. Accepts `route`, optional `privacy`,
-`exclude_targets`, `job_id`, `ttl_s` (10..86400), and `lease_id`. Returns `201`
-with the persisted lease (`mode: "proxy" | "native"`, `target`, `member`,
-`resource_group`, `model`, `expires_at`).
+`external_managed` native CLIs. Accepts `route`, optional `protocol`
+(`chat_completions` | `anthropic_messages` | `open_ai_responses`), optional
+`mode` (`proxy` | `native`), optional `privacy`, `exclude_targets`, `job_id`,
+`ttl_s` (10..86400), and `lease_id`. Enforces target, per-member
+`max_active_sessions`, and `resource_group` lane caps atomically in SQLite.
+Returns `201` with the persisted lease (`mode: "proxy" | "native"`, `target`,
+`member`, `resource_group`, `model`, `expires_at`).
 
 ### `GET /v1/leases` and `GET /v1/leases/{id}`
 
@@ -144,7 +160,10 @@ Push observed multi-window quota readings:
 ### `GET /v1/usage`
 
 Query passive and lease-reported token aggregates from SQLite with optional
-query parameters `client`, `job_id`, `lease_id`, `target`, and RFC 3339 `since`.
+query parameters `client`, `route`, `job_id`, `lease_id`, `target`, RFC 3339
+`since`, and RFC 3339 `until`. Totals and per-target breakdown rows include
+`requests`, `error_requests` (`status_code >= 400`), token counts, and
+`total_duration_ms`.
 
 ## Admin plane (`admin` role)
 
@@ -153,6 +172,11 @@ query parameters `client`, `job_id`, `lease_id`, `target`, and RFC 3339 `since`.
 Set or clear a persisted runtime override (`drained`, `admit_cap_pct`,
 `hard_cap_pct`, `reason`) bounded by either `ttl_s` (1..604800) or
 `until_reset = true`.
+
+### `DELETE /v1/providers/{name}/cooldown`
+
+Clear an active reactive 429 cooldown for `<name>` immediately (`200` on
+success, `404` if the provider does not exist).
 
 ### `POST /v1/admin/reload`
 
@@ -214,8 +238,11 @@ daemon without placing bearer secrets in argv.
 
 - `octoroute config [-o, --output <PATH>]` — emit the v4 configuration template
   to stdout or a new file (refuses to overwrite an existing file).
+- `octoroute check` — validate `--config` (schema, cross-references, CIDRs, and
+  optional sibling `.env` / environment secret resolution) offline without
+  binding the listener or opening `state_db`.
 - `octoroute budget` — `GET /v1/budget` (`orchestrator`+).
-- `octoroute lease acquire --route <NAME> [--privacy <local-only|cloud-allowed|cloud-only>] [--exclude <TARGET>]... [--job <ID>] [--ttl <SECS>] [--lease-id <ID>]` — `POST /v1/leases` (`orchestrator`+).
+- `octoroute lease acquire --route <NAME> [--protocol <chat_completions|anthropic_messages|open_ai_responses>] [--mode <proxy|native>] [--privacy <local-only|cloud-allowed|cloud-only>] [--exclude <TARGET>]... [--job <ID>] [--ttl <SECS>] [--lease-id <ID>]` — `POST /v1/leases` (`orchestrator`+).
 - `octoroute lease heartbeat <LEASE_ID> [--ttl <SECS>]` — `POST /v1/leases/{id}/heartbeat` (`orchestrator`+).
 - `octoroute lease release <LEASE_ID> [--outcome <STR>] [--input-tokens <N>] [--output-tokens <N>] [--cache-read-tokens <N>] [--cache-write-tokens <N>]` — `DELETE /v1/leases/{id}` (`orchestrator`+).
 - `octoroute lease list` — `GET /v1/leases` (`orchestrator`+).
@@ -223,8 +250,9 @@ daemon without placing bearer secrets in argv.
 - `octoroute quota push <PROVIDER> --window <NAME> --used-pct <PCT> [--resets-at <RFC3339>] [--source <STR>]` — `PUT /v1/providers/{name}/quota` (`orchestrator`+).
 - `octoroute override set <PROVIDER> [--drain] [--admit-cap <PCT>] [--hard-cap <PCT>] [--ttl <SECS>] [--until-reset] [--reason <TEXT>]` — `PUT /v1/providers/{name}/override` (`admin`).
 - `octoroute override clear <PROVIDER>` — `DELETE /v1/providers/{name}/override` (`admin`).
+- `octoroute cooldown clear <PROVIDER>` — `DELETE /v1/providers/{name}/cooldown` (`admin`).
 - `octoroute reload` — `POST /v1/admin/reload` (`admin`).
-- `octoroute usage [--client <NAME>] [--job <ID>] [--lease <ID>] [--target <NAME>] [--since <RFC3339>]` — `GET /v1/usage` (`orchestrator`+).
+- `octoroute usage [--client <NAME>] [--route <NAME>] [--job <ID>] [--lease <ID>] [--target <NAME>] [--since <RFC3339>] [--until <RFC3339>]` — `GET /v1/usage` (`orchestrator`+).
 
 ## Security headers
 

@@ -3,25 +3,31 @@
 mod body;
 mod credential;
 mod readiness;
+mod types;
 
 #[cfg(test)]
 mod mutation_tests;
 #[cfg(test)]
 mod tests;
 
-use body::{build_anthropic_native_body, build_open_ai_body};
+use body::{build_anthropic_native_body, build_open_ai_body, build_open_ai_responses_body};
 use credential::{CachedCredential, ProviderCredentialSource};
 use readiness::CachedReadiness;
 
 pub use body::{ProviderRegistryBuildError, ProviderRequestError};
 pub(super) use readiness::authorize_http;
+pub(super) use types::{
+    HttpProviderDispatch, ProviderDispatch, ProviderDispatchHeaders, ProviderHttpAdapter,
+    is_upstream_credential_rejection,
+};
+pub use types::{ProviderAdmissionOutcome, ProviderAdmissionState, ProviderLease};
 
 use super::{
     ProviderConfig, ProviderCredentialConfig, ProviderProfile, ProviderProtocol,
     ProviderRuntimeConfig, ReasoningEffort, anthropic,
-    codex::{self, ChildEnvironment, CodexRequest},
+    codex::{self, ChildEnvironment},
     metrics::FabricMetrics,
-    queue::{PriorityPermit, PrioritySemaphore, RoutePriority},
+    queue::{PrioritySemaphore, RoutePriority},
     transport::UpstreamDeadlines,
 };
 use crate::gateway::{
@@ -30,9 +36,7 @@ use crate::gateway::{
     request::{GatewayRequest, InboundProtocol},
 };
 use axum::http::StatusCode;
-use bytes::Bytes;
 use reqwest::{Client, Url};
-use secrecy::SecretString;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
@@ -45,105 +49,6 @@ const CHAT_COMPLETIONS_PATH: &str = "chat/completions";
 const RESPONSES_PATH: &str = "responses";
 const ANTHROPIC_MESSAGES_PATH: &str = "messages";
 const MODELS_PATH: &str = "models";
-
-/// Whether an upstream or its authenticating proxy refused Octoroute's credential.
-pub(super) const fn is_upstream_credential_rejection(status: StatusCode) -> bool {
-    matches!(
-        status,
-        StatusCode::UNAUTHORIZED
-            | StatusCode::FORBIDDEN
-            | StatusCode::PROXY_AUTHENTICATION_REQUIRED
-    )
-}
-
-/// Bounded provider state used by readiness, fallback policy, and error mapping.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProviderAdmissionState {
-    Ready,
-    Disabled,
-    Incompatible,
-    Busy,
-    Unavailable,
-    /// Excluded from default fallback so an expired key never silently bills another provider.
-    Unauthenticated,
-    /// Provider hit a configured quota cap, fail-closed staleness, or drain override.
-    BudgetExhausted,
-    /// Provider is inside an active reactive 429 cooldown window.
-    RateLimited,
-}
-
-/// Result of attempting to reserve one configured provider.
-pub enum ProviderAdmissionOutcome {
-    Admitted(Box<ProviderLease>),
-    Rejected(ProviderAdmissionState),
-}
-
-/// One provider dispatch with its isolated credential/process state and permit.
-pub struct ProviderLease {
-    provider: String,
-    model: String,
-    protocol_label: &'static str,
-    dispatch: ProviderDispatch,
-    deadlines: UpstreamDeadlines,
-    permit: PriorityPermit,
-}
-
-impl ProviderLease {
-    pub fn provider(&self) -> &str {
-        &self.provider
-    }
-
-    pub fn model(&self) -> &str {
-        &self.model
-    }
-
-    pub(crate) fn protocol_label(&self) -> &'static str {
-        self.protocol_label
-    }
-
-    pub(super) fn into_transport_parts(
-        self,
-    ) -> (ProviderDispatch, UpstreamDeadlines, PriorityPermit) {
-        (self.dispatch, self.deadlines, self.permit)
-    }
-}
-
-pub(super) enum ProviderDispatch {
-    Http(HttpProviderDispatch),
-    Codex(CodexRequest),
-}
-
-pub(super) struct HttpProviderDispatch {
-    pub(super) url: Url,
-    pub(super) model: String,
-    pub(super) api_key: SecretString,
-    pub(super) body: Bytes,
-    pub(super) adapter: ProviderHttpAdapter,
-    pub(super) headers: ProviderDispatchHeaders,
-}
-
-pub(super) enum ProviderDispatchHeaders {
-    Default,
-    OpenRouterAuto,
-    OpenCodeGo { session_id: String },
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(super) enum ProviderHttpAdapter {
-    /// Opaque JSON/SSE passthrough (OpenAI Chat, OpenAI Responses, or Anthropic native `/v1/messages`).
-    Passthrough(ProviderProtocol),
-    /// OpenAI Chat Completions <-> Anthropic Messages translation.
-    AnthropicTranslate { stream: bool },
-}
-
-impl ProviderHttpAdapter {
-    pub(super) const fn protocol(self) -> ProviderProtocol {
-        match self {
-            Self::Passthrough(protocol) => protocol,
-            Self::AnthropicTranslate { .. } => ProviderProtocol::Anthropic,
-        }
-    }
-}
 
 /// Runtime providers keyed only by validated configuration names.
 pub struct ProviderRegistry {
@@ -252,6 +157,10 @@ impl ProviderRegistry {
     }
 
     /// Reserve and prepare one configured provider request.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "provider admission carries protocol context, priority, queue override, session, and optional beta headers"
+    )]
     pub(super) async fn try_admit(
         &self,
         name: &str,
@@ -260,6 +169,7 @@ impl ProviderRegistry {
         priority: RoutePriority,
         queue_timeout_override: Option<Duration>,
         session_id: Option<&str>,
+        anthropic_beta: Option<&str>,
     ) -> Result<ProviderAdmissionOutcome, ProviderRequestError> {
         let Some(runtime) = self.providers.get(name) else {
             return Ok(ProviderAdmissionOutcome::Rejected(
@@ -275,7 +185,13 @@ impl ProviderRegistry {
             )),
             ProviderRuntime::Http(provider) => {
                 provider
-                    .try_admit(request, priority, queue_timeout_override, session_id)
+                    .try_admit(
+                        request,
+                        priority,
+                        queue_timeout_override,
+                        session_id,
+                        anthropic_beta,
+                    )
                     .await
             }
             ProviderRuntime::Codex(provider) => {
@@ -379,6 +295,7 @@ impl HttpProvider {
         priority: RoutePriority,
         queue_timeout_override: Option<Duration>,
         session_id: Option<&str>,
+        anthropic_beta: Option<&str>,
     ) -> Result<ProviderAdmissionOutcome, ProviderRequestError> {
         // Check wire-protocol and profile compatibility before taking a queue slot
         // or resolving credentials.
@@ -437,7 +354,7 @@ impl HttpProvider {
                 build_anthropic_native_body(&self.config, request)?
             }
             ProviderHttpAdapter::Passthrough(ProviderProtocol::OpenAiResponses) => {
-                request.body_bytes_for_model(&self.config.model)?
+                build_open_ai_responses_body(&self.config, request)?
             }
             ProviderHttpAdapter::AnthropicTranslate { .. } => {
                 match anthropic::build_request(&self.config, request) {
@@ -460,6 +377,13 @@ impl HttpProvider {
                 ));
             }
         };
+        let forwarded_beta = matches!(
+            adapter,
+            ProviderHttpAdapter::Passthrough(ProviderProtocol::Anthropic)
+        )
+        .then_some(anthropic_beta)
+        .flatten()
+        .map(str::to_string);
         Ok(ProviderAdmissionOutcome::Admitted(Box::new(
             ProviderLease {
                 provider: self.config.name.clone(),
@@ -472,6 +396,7 @@ impl HttpProvider {
                     body,
                     adapter,
                     headers,
+                    anthropic_beta: forwarded_beta,
                 }),
                 deadlines: UpstreamDeadlines::new(
                     self.config.timeout_ms,

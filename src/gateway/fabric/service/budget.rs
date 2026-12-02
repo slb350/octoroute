@@ -213,13 +213,7 @@ where
         let count = records.len();
         self.store
             .upsert_quota_windows(&records)
-            .map_err(|_| ControlError {
-                status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                error_type: "upstream_error",
-                code: "state_store_error",
-                message: "could not store quota snapshot".to_string(),
-                reset_at: None,
-            })?;
+            .map_err(|_| ControlError::store_error("could not store quota snapshot"))?;
         Ok(count)
     }
 
@@ -310,13 +304,7 @@ where
                 reason,
                 now_secs: now,
             })
-            .map_err(|_| ControlError {
-                status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                error_type: "upstream_error",
-                code: "state_store_error",
-                message: "could not save runtime override".to_string(),
-                reset_at: None,
-            })?;
+            .map_err(|_| ControlError::store_error("could not save runtime override"))?;
         Ok(OverrideView {
             drained: saved.drained,
             admit_cap_pct: saved.admit_cap_pct,
@@ -336,23 +324,26 @@ where
         }
         self.store
             .clear_override(provider)
-            .map_err(|_| ControlError {
-                status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                error_type: "upstream_error",
-                code: "state_store_error",
-                message: "could not clear runtime override".to_string(),
-                reset_at: None,
-            })
+            .map_err(|_| ControlError::store_error("could not clear runtime override"))
+    }
+
+    pub(crate) fn clear_provider_cooldown(&self, provider: &str) -> Result<bool, ControlError> {
+        let runtime = self.runtime();
+        if !runtime.config.providers.contains_key(provider) {
+            return Err(ControlError::not_found(
+                "unknown_provider",
+                format!("unknown provider `{provider}`"),
+            ));
+        }
+        self.store
+            .clear_cooldown(&format!("provider:{provider}"))
+            .map_err(|_| ControlError::store_error("could not clear provider cooldown"))
     }
 
     pub(crate) fn query_usage(&self, filter: UsageFilter) -> Result<UsageSummary, ControlError> {
-        self.store.query_usage(&filter).map_err(|_| ControlError {
-            status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            error_type: "upstream_error",
-            code: "state_store_error",
-            message: "could not query usage ledger".to_string(),
-            reset_at: None,
-        })
+        self.store
+            .query_usage(&filter)
+            .map_err(|_| ControlError::store_error("could not query usage ledger"))
     }
 
     /// Filter visible `/v1/models` IDs for one authenticated client.

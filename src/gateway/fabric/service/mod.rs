@@ -4,6 +4,7 @@ mod budget;
 pub(crate) mod control;
 mod local_step;
 mod provider_step;
+mod reload;
 mod responses;
 mod routing;
 mod runtime;
@@ -15,13 +16,22 @@ mod mutation_tests;
 #[cfg(test)]
 mod routing_tests;
 
-pub use runtime::{FabricGatewayServiceBuildError, FabricReadiness, ReloadError};
+pub use runtime::{
+    FabricGatewayServiceBuildError, FabricReadiness, OfflineCheckSummary, ReloadError,
+    check_config_offline,
+};
 
+#[cfg(test)]
+use super::PoolAdmissionState;
+#[cfg(test)]
+use reload::restart_required_fields_changed;
 use responses::route_error;
 use routing::DispatchContext;
+#[cfg(test)]
+use runtime::fresh_readiness_snapshot;
 use runtime::{
     LiveRuntime, ReloadSource, body_read_error_response, build_live_runtime,
-    fresh_readiness_snapshot, read_bounded_body_before_deadline,
+    read_bounded_body_before_deadline,
 };
 
 use super::http_support::{
@@ -29,13 +39,12 @@ use super::http_support::{
     metadata_authorization_error, rate_limit_response,
 };
 use super::{
-    FabricConfig, FabricTransport, FabricTransportError, FabricUpstreamTransport,
-    PoolAdmissionState, PrivacyDirective, net_guard::build_local_http_client,
-    policy::RequestDirectives, state::StateStore,
+    FabricConfig, FabricTransport, FabricTransportError, FabricUpstreamTransport, PrivacyDirective,
+    net_guard::build_local_http_client, policy::RequestDirectives, state::StateStore,
 };
 use crate::gateway::{
     auth::{AuthError, AuthenticatedClient, ClientRole},
-    env::{DotenvEnvironment, Environment, ProcessEnvironment},
+    env::Environment,
     http_client::build as build_http_client,
     request::{GatewayRequest, InboundProtocol},
 };
@@ -43,7 +52,6 @@ use axum::{
     body::{Body, Bytes},
     http::{HeaderMap, Request, Response, StatusCode},
 };
-use futures_util::future::join_all;
 use reqwest::Client;
 use std::{
     path::{Path, PathBuf},
@@ -146,6 +154,7 @@ where
             local_client,
             provider_client.clone(),
             &store,
+            None,
         )?;
         Ok(Self {
             live: RwLock::new(Arc::new(runtime)),
@@ -155,68 +164,6 @@ where
             reload_source,
             readiness_cache: Mutex::new(None),
         })
-    }
-
-    fn runtime(&self) -> Arc<LiveRuntime> {
-        Arc::clone(
-            &self
-                .live
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
-    }
-
-    /// Atomically swap in a freshly validated configuration + `.env` while keeping active streams/leases intact.
-    pub fn reload_from_config<E>(
-        &self,
-        config: FabricConfig,
-        environment: E,
-    ) -> Result<(), FabricGatewayServiceBuildError>
-    where
-        E: Environment + Send + Sync + 'static,
-    {
-        let local_client = build_local_http_client(
-            config.local_ip_policy(),
-            config.server.local_ca_cert_path.as_deref().map(Path::new),
-        )?;
-        let next = build_live_runtime(
-            config,
-            Arc::new(environment),
-            local_client,
-            self.provider_client.clone(),
-            &self.store,
-        )?;
-        {
-            let mut guard = self
-                .live
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if restart_required_fields_changed(&guard.config.server, &next.config.server) {
-                tracing::warn!(
-                    "server.host, server.port, and server.state_db changes require a process restart to take effect"
-                );
-            }
-            *guard = Arc::new(next);
-        }
-        if let Ok(mut cache) = self.readiness_cache.try_lock() {
-            *cache = None;
-        }
-        tracing::info!("Octoroute configuration reloaded atomically");
-        Ok(())
-    }
-
-    /// Reload configuration and optional `.env` from the configured filesystem path.
-    pub fn reload_from_disk(&self) -> Result<(), ReloadError> {
-        let Some(source) = &self.reload_source else {
-            return Err(ReloadError::NoConfigPath);
-        };
-        let input = std::fs::read_to_string(&source.config_path).map_err(ReloadError::ReadFile)?;
-        let config = FabricConfig::from_toml(&input)?;
-        let environment =
-            DotenvEnvironment::from_optional_path(&source.dotenv_path, ProcessEnvironment)
-                .map_err(|e| ReloadError::Dotenv(e.to_string()))?;
-        self.reload_from_config(config, environment)?;
-        Ok(())
     }
 
     /// Handle one OpenAI Chat Completions request from pre-read bytes (useful in unit tests).
@@ -342,54 +289,6 @@ where
 
     pub fn model_ids(&self) -> Vec<String> {
         self.runtime().model_ids.clone()
-    }
-
-    pub async fn cached_readiness(&self) -> FabricReadiness {
-        let mut cached = self.readiness_cache.lock().await;
-        if let Some(readiness) = fresh_readiness_snapshot(cached.as_ref(), Instant::now()) {
-            return readiness;
-        }
-        let readiness = self.readiness().await;
-        *cached = Some((Instant::now(), readiness.clone()));
-        readiness
-    }
-
-    pub async fn readiness(&self) -> FabricReadiness {
-        let runtime = self.runtime();
-        let probes = runtime
-            .reachable_pools
-            .iter()
-            .filter_map(|name| {
-                runtime
-                    .config
-                    .local_pools
-                    .get(name)
-                    .map(|pool_config| (name, pool_config))
-            })
-            .map(|(name, pool_config)| {
-                let pool = runtime.pools.get(name).cloned();
-                let name = name.clone();
-                let enabled = pool_config.enabled;
-                async move {
-                    let state = if !enabled {
-                        PoolAdmissionState::Disabled
-                    } else {
-                        match pool {
-                            Some(pool) => pool.readiness_state().await,
-                            None => PoolAdmissionState::Unhealthy,
-                        }
-                    };
-                    (name, state)
-                }
-            });
-        FabricReadiness {
-            pools: join_all(probes).await.into_iter().collect(),
-            providers: runtime
-                .providers
-                .readiness(&runtime.reachable_providers)
-                .await,
-            quota_stale: self.any_quota_stale(&runtime),
-        }
     }
 
     pub fn metrics_text(&self) -> String {
@@ -585,11 +484,4 @@ impl FabricGatewayService<FabricTransport> {
             reload_source,
         )
     }
-}
-
-pub(super) fn restart_required_fields_changed(
-    prev: &super::FabricServerConfig,
-    next: &super::FabricServerConfig,
-) -> bool {
-    prev.host != next.host || prev.port != next.port || prev.state_db != next.state_db
 }

@@ -19,6 +19,7 @@ fn sample_lease(id: &str, target: &str, group: Option<&str>, now: i64) -> NewLea
         now_secs: now,
         ttl_secs: 600,
         target_max_sessions: 2,
+        member_max_sessions: None,
         group_max_sessions: group.map(|_| 1),
     }
 }
@@ -481,7 +482,25 @@ async fn cooldown_cache_clear_streak_reset_and_usage_batch_flush_and_prune_loop_
             .expect("cd")
             .is_none()
     );
-    store.clear_cooldown("provider:kimi").expect("clear absent");
+    assert!(!store.clear_cooldown("provider:kimi").expect("clear absent"));
+    // If a concurrent caller already deleted the SQLite row before cache eviction, `clear_cooldown`
+    // must report `false` (`removed == 0`) while still evicting the stale cache entry.
+    store.cache_write().cooldowns.insert(
+        "provider:kimi".to_string(),
+        super::CooldownRecord {
+            target_key: "provider:kimi".to_string(),
+            until_ts: now + 60,
+            reason: "stale_cache".to_string(),
+            consecutive_429: 1,
+            updated_at: now,
+        },
+    );
+    assert!(
+        !store
+            .clear_cooldown("provider:kimi")
+            .expect("clear already-removed sqlite row")
+    );
+    assert!(!store.cache_read().cooldowns.contains_key("provider:kimi"));
 
     // clear_override reports true when deleting an existing row and false when absent.
     store

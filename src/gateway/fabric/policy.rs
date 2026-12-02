@@ -13,8 +13,11 @@ const SESSION_HEADER: &str = "x-octoroute-session";
 const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
 const JOB_HEADER: &str = "x-octoroute-job";
 const EXCLUDE_TARGETS_HEADER: &str = "x-octoroute-exclude-targets";
+const EXCLUDE_HEADER: &str = "x-octoroute-exclude";
 const EXCLUDE_PROVIDER_HEADER: &str = "x-octoroute-exclude-provider";
+const ANTHROPIC_BETA_HEADER: &str = "anthropic-beta";
 const MAX_IDENTIFIER_BYTES: usize = 128;
+const MAX_ANTHROPIC_BETA_TOKENS: usize = 16;
 
 /// Optional request-level privacy constraint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,17 +54,18 @@ pub enum PrivacyDirectiveError {
     Invalid,
 }
 
-/// Validated session, job, and target-exclusion directives from request headers.
+/// Validated session, job, target-exclusion, and Anthropic beta directives from request headers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RequestDirectives {
     pub session_id: Option<String>,
     pub job_id: Option<String>,
     pub exclude_targets: BTreeSet<RouteTarget>,
+    pub anthropic_beta: Option<String>,
 }
 
 impl RequestDirectives {
     /// Parse optional `X-Octoroute-Session` (falling back to `x-opencode-session`),
-    /// `X-Octoroute-Job`, and exclusion headers.
+    /// `X-Octoroute-Job`, exclusion headers, and `anthropic-beta`.
     pub fn from_headers(headers: &HeaderMap) -> Result<Self, RequestDirectivesError> {
         let session_id = match parse_bounded_header(headers, SESSION_HEADER)
             .map_err(|_| RequestDirectivesError::InvalidSession)?
@@ -74,46 +78,27 @@ impl RequestDirectives {
             .map_err(|_| RequestDirectivesError::InvalidJob)?;
 
         let mut exclude_targets = BTreeSet::new();
-        for value in headers.get_all(EXCLUDE_TARGETS_HEADER) {
-            let text = value
-                .to_str()
-                .map_err(|_| RequestDirectivesError::InvalidExclusion)?;
-            for item in text.split(',') {
-                let item = item.trim();
-                if item.is_empty() {
-                    continue;
-                }
-                let target: RouteTarget = item
-                    .parse()
-                    .map_err(|_| RequestDirectivesError::InvalidExclusion)?;
-                exclude_targets.insert(target);
-            }
+        for header in [EXCLUDE_TARGETS_HEADER, EXCLUDE_HEADER] {
+            parse_exclusions(headers, header, true, &mut exclude_targets)?;
         }
-        for value in headers.get_all(EXCLUDE_PROVIDER_HEADER) {
-            let text = value
-                .to_str()
-                .map_err(|_| RequestDirectivesError::InvalidExclusion)?;
-            for item in text.split(',') {
-                let item = item.trim();
-                if item.is_empty() {
-                    continue;
-                }
-                if !is_bounded_identifier(item) {
-                    return Err(RequestDirectivesError::InvalidExclusion);
-                }
-                exclude_targets.insert(RouteTarget::Provider(item.to_string()));
-            }
-        }
+        parse_exclusions(
+            headers,
+            EXCLUDE_PROVIDER_HEADER,
+            false,
+            &mut exclude_targets,
+        )?;
+        let anthropic_beta = parse_anthropic_beta(headers)?;
 
         Ok(Self {
             session_id,
             job_id,
             exclude_targets,
+            anthropic_beta,
         })
     }
 }
 
-/// Invalid session, job, or exclusion headers.
+/// Invalid session, job, exclusion, or `anthropic-beta` headers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum RequestDirectivesError {
     #[error(
@@ -128,6 +113,71 @@ pub enum RequestDirectivesError {
         "invalid target exclusion header; expected comma-separated `pool:<name>` / `provider:<name>` or provider names"
     )]
     InvalidExclusion,
+    #[error(
+        "invalid anthropic-beta header; expected up to 16 comma-separated bounded ASCII identifiers"
+    )]
+    InvalidAnthropicBeta,
+}
+
+fn parse_exclusions(
+    headers: &HeaderMap,
+    header_name: &'static str,
+    allow_typed: bool,
+    exclude_targets: &mut BTreeSet<RouteTarget>,
+) -> Result<(), RequestDirectivesError> {
+    for value in headers.get_all(header_name) {
+        let text = value
+            .to_str()
+            .map_err(|_| RequestDirectivesError::InvalidExclusion)?;
+        for item in text.split(',') {
+            let item = item.trim();
+            if item.is_empty() {
+                continue;
+            }
+            let target = parse_exclude_target(item, allow_typed)
+                .ok_or(RequestDirectivesError::InvalidExclusion)?;
+            exclude_targets.insert(target);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_exclude_target(item: &str, allow_typed: bool) -> Option<RouteTarget> {
+    if allow_typed && item.contains(':') {
+        item.parse().ok()
+    } else if is_bounded_identifier(item) {
+        Some(RouteTarget::Provider(item.to_string()))
+    } else {
+        None
+    }
+}
+
+fn parse_anthropic_beta(headers: &HeaderMap) -> Result<Option<String>, RequestDirectivesError> {
+    let mut values = headers.get_all(ANTHROPIC_BETA_HEADER).iter().peekable();
+    if values.peek().is_none() {
+        return Ok(None);
+    }
+    let mut tokens: Vec<String> = Vec::new();
+    let mut total_count = 0usize;
+    for value in values {
+        let text = value
+            .to_str()
+            .map_err(|_| RequestDirectivesError::InvalidAnthropicBeta)?;
+        for segment in text.split(',') {
+            let token = segment.trim_ascii();
+            if !is_bounded_identifier(token) {
+                return Err(RequestDirectivesError::InvalidAnthropicBeta);
+            }
+            total_count += 1;
+            if total_count > MAX_ANTHROPIC_BETA_TOKENS {
+                return Err(RequestDirectivesError::InvalidAnthropicBeta);
+            }
+            if !tokens.iter().any(|existing| existing == token) {
+                tokens.push(token.to_string());
+            }
+        }
+    }
+    Ok(Some(tokens.join(",")))
 }
 
 fn parse_bounded_header(headers: &HeaderMap, name: &'static str) -> Result<Option<String>, ()> {
@@ -349,5 +399,132 @@ mod tests {
             RequestDirectives::from_headers(&invalid),
             Err(RequestDirectivesError::InvalidSession)
         );
+    }
+
+    #[test]
+    fn exclude_targets_and_exclude_headers_accept_typed_and_bare_provider_targets() {
+        for header in [EXCLUDE_TARGETS_HEADER, EXCLUDE_HEADER] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header,
+                HeaderValue::from_static("pool:workers, provider:zai, kimi"),
+            );
+            let directives =
+                RequestDirectives::from_headers(&headers).expect("valid unified exclusions");
+            assert_eq!(
+                directives.exclude_targets,
+                BTreeSet::from([
+                    RouteTarget::LocalPool("workers".into()),
+                    RouteTarget::Provider("zai".into()),
+                    RouteTarget::Provider("kimi".into()),
+                ]),
+                "header `{header}` must parse pool:, provider:, and bare provider names"
+            );
+
+            for bad in ["unknown:kimi", "../bad", "pool:../bad", "provider:"] {
+                let mut bad_headers = HeaderMap::new();
+                bad_headers.insert(header, HeaderValue::from_static(bad));
+                assert_eq!(
+                    RequestDirectives::from_headers(&bad_headers),
+                    Err(RequestDirectivesError::InvalidExclusion),
+                    "header `{header}` must reject `{bad}`"
+                );
+            }
+        }
+
+        // Deprecated exclude-provider header still rejects typed `pool:` prefixes.
+        let mut typed_in_provider = HeaderMap::new();
+        typed_in_provider.insert(
+            EXCLUDE_PROVIDER_HEADER,
+            HeaderValue::from_static("pool:workers"),
+        );
+        assert_eq!(
+            RequestDirectives::from_headers(&typed_in_provider),
+            Err(RequestDirectivesError::InvalidExclusion)
+        );
+    }
+
+    #[test]
+    fn anthropic_beta_header_validates_deduplicates_and_bounds_tokens() {
+        let absent = RequestDirectives::from_headers(&HeaderMap::new()).expect("absent");
+        assert_eq!(absent.anthropic_beta, None);
+
+        let mut single = HeaderMap::new();
+        single.insert(
+            ANTHROPIC_BETA_HEADER,
+            HeaderValue::from_static(
+                " claude-code-20250219 , interleaved-thinking-2025-05-14 , claude-code-20250219 ",
+            ),
+        );
+        let directives = RequestDirectives::from_headers(&single).expect("valid beta");
+        assert_eq!(
+            directives.anthropic_beta.as_deref(),
+            Some("claude-code-20250219,interleaved-thinking-2025-05-14")
+        );
+
+        let mut multiple = HeaderMap::new();
+        multiple.append(ANTHROPIC_BETA_HEADER, HeaderValue::from_static("beta-1"));
+        multiple.append(
+            ANTHROPIC_BETA_HEADER,
+            HeaderValue::from_static("beta-2, beta-1"),
+        );
+        let directives = RequestDirectives::from_headers(&multiple).expect("valid multi-header");
+        assert_eq!(directives.anthropic_beta.as_deref(), Some("beta-1,beta-2"));
+
+        // Exact boundary: 16 tokens accepted, 17 tokens rejected.
+        let sixteen = (0..16)
+            .map(|i| format!("beta-{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut at_limit = HeaderMap::new();
+        at_limit.insert(
+            ANTHROPIC_BETA_HEADER,
+            HeaderValue::from_str(&sixteen).expect("header"),
+        );
+        assert!(RequestDirectives::from_headers(&at_limit).is_ok());
+
+        let seventeen = (0..17)
+            .map(|i| format!("beta-{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut over_limit = HeaderMap::new();
+        over_limit.insert(
+            ANTHROPIC_BETA_HEADER,
+            HeaderValue::from_str(&seventeen).expect("header"),
+        );
+        assert_eq!(
+            RequestDirectives::from_headers(&over_limit),
+            Err(RequestDirectivesError::InvalidAnthropicBeta)
+        );
+
+        for invalid in [
+            "",
+            "   ",
+            "beta-1,",
+            "beta-1,,beta-2",
+            "bad/beta",
+            ".",
+            "..",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(ANTHROPIC_BETA_HEADER, HeaderValue::from_static(invalid));
+            assert_eq!(
+                RequestDirectives::from_headers(&headers),
+                Err(RequestDirectivesError::InvalidAnthropicBeta),
+                "must reject `{invalid}`"
+            );
+        }
+
+        for bytes in [b"beta-\xff".as_slice(), "beta-é".as_bytes()] {
+            let mut non_ascii = HeaderMap::new();
+            non_ascii.insert(
+                ANTHROPIC_BETA_HEADER,
+                HeaderValue::from_bytes(bytes).expect("header bytes"),
+            );
+            assert_eq!(
+                RequestDirectives::from_headers(&non_ascii),
+                Err(RequestDirectivesError::InvalidAnthropicBeta)
+            );
+        }
     }
 }

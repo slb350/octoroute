@@ -10,7 +10,7 @@ use super::{
         authorize_http, is_upstream_credential_rejection,
     },
 };
-use crate::gateway::http_client::authorized;
+use crate::gateway::{http_client::authorized, request::InboundProtocol};
 use axum::{
     body::Body,
     http::{
@@ -94,7 +94,6 @@ pub trait FabricUpstreamTransport: Send + Sync {
 /// Production v4 transport with separate pooled local (CIDR-guarded) and cloud clients.
 #[derive(Clone)]
 pub struct FabricTransport {
-    local_client: Client,
     provider_client: Client,
 }
 
@@ -103,17 +102,13 @@ impl FabricTransport {
     #[cfg(test)]
     pub(crate) fn with_client(client: Client) -> Self {
         Self {
-            local_client: client.clone(),
             provider_client: client,
         }
     }
 
     /// Build a transport with a dedicated CIDR-guarded local client and cloud client.
-    pub(crate) fn with_clients(local_client: Client, provider_client: Client) -> Self {
-        Self {
-            local_client,
-            provider_client,
-        }
+    pub(crate) fn with_clients(_local_client: Client, provider_client: Client) -> Self {
+        Self { provider_client }
     }
 }
 
@@ -121,24 +116,31 @@ impl FabricUpstreamTransport for FabricTransport {
     type Error = FabricTransportError;
 
     async fn local(&self, lease: PoolLease) -> Result<PreparedUpstreamResponse, Self::Error> {
-        let (chat_url, api_key, request_body, deadlines, permits) = lease.into_transport_parts();
-        let request = authorized(
-            self.local_client
-                .post(chat_url)
-                .timeout(deadlines.total)
-                .header(CONTENT_TYPE, "application/json")
-                .body(request_body),
-            api_key.as_ref(),
-        )
-        .build()
-        .map_err(FabricTransportError::BuildRequest)?;
-        execute_passthrough(
-            &self.local_client,
-            request,
+        let (
+            client,
+            target_url,
+            api_key,
+            request_body,
+            protocol,
+            anthropic_beta,
             deadlines,
-            PermitGuard::new(permits),
-        )
-        .await
+            permits,
+        ) = lease.into_transport_parts();
+        let mut builder = client
+            .post(target_url)
+            .timeout(deadlines.total)
+            .header(CONTENT_TYPE, "application/json")
+            .body(request_body);
+        if protocol == InboundProtocol::AnthropicMessages {
+            builder = builder.header("anthropic-version", "2023-06-01");
+            if let Some(beta) = anthropic_beta.as_deref() {
+                builder = builder.header("anthropic-beta", beta);
+            }
+        }
+        let request = authorized(builder, api_key.as_ref())
+            .build()
+            .map_err(FabricTransportError::BuildRequest)?;
+        execute_passthrough(&client, request, deadlines, PermitGuard::new(permits)).await
     }
 
     async fn provider(
@@ -200,6 +202,9 @@ async fn dispatch_http(
         ProviderDispatchHeaders::OpenCodeGo { session_id } => {
             request = request.header(OPENCODE_SESSION, session_id);
         }
+    }
+    if let Some(beta) = dispatch.anthropic_beta {
+        request = request.header("anthropic-beta", beta);
     }
     let request = request
         .build()

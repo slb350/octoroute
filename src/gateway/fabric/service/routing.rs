@@ -160,6 +160,21 @@ where
                 ctx.request_id,
             );
         }
+        if let Some(bound_proto) = lease.protocol.as_deref()
+            && matches!(
+                bound_proto,
+                "chat_completions" | "anthropic_messages" | "open_ai_responses"
+            )
+            && bound_proto != request.protocol().as_str()
+        {
+            return error_response(
+                StatusCode::CONFLICT,
+                "session lease is bound to a different wire protocol",
+                "invalid_request_error",
+                "session_protocol_mismatch",
+                ctx.request_id,
+            );
+        }
 
         let ttl_secs = i64::try_from(runtime.config.server.default_lease_ttl_s).unwrap_or(1_800);
         let next_expires_at = now.saturating_add(ttl_secs.max(1));

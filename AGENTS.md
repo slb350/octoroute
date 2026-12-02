@@ -21,7 +21,7 @@ authenticated gateway and embedded SQLite WAL state store.
 ```text
 Client / Orchestrator -> Octoroute v4 (scoped auth, SQLite WAL state, live reload)
                       -> Data plane: /v1/chat/completions, /v1/messages, /v1/responses
-                      -> Control plane: /v1/leases*, /v1/budget, /v1/usage, /v1/providers/*/quota|override, /v1/admin/reload
+                      -> Control plane: /v1/leases*, /v1/budget, /v1/usage, /v1/providers/*/quota|override|cooldown, /v1/admin/reload
                       -> Local pool member (llama.cpp / Strata / oMLX + shared resource_groups + connect-time IP guard)
                       -> HTTP provider (OpenAI / OpenAI Responses / Anthropic native or translated)
                       -> Codex CLI provider (one-shot ChatGPT subscription)
@@ -39,14 +39,19 @@ strict session pinning, quota hysteresis, reactive 429 cooldowns, and lane caps.
   `rust-toolchain.toml`; CI is authoritative for MSRV.
 - `Cargo.lock` is tracked because Octoroute ships a deployable binary.
 - Data plane endpoints: `POST /v1/chat/completions`, `POST /v1/messages`
-  (native Anthropic passthrough; accepts `Authorization: Bearer` or `x-api-key`),
+  (native Anthropic passthrough; accepts `Authorization: Bearer` or `x-api-key`,
+  routes to `protocol = "anthropic"` providers or local pools with `"messages"`
+  capability, and forwards validated `anthropic-beta` headers),
   `POST /v1/responses` (native OpenAI Responses passthrough), and `GET /v1/models`
   (filtered by the authenticated client's `allowed_routes`).
-- Control plane endpoints (`orchestrator`+ role): `POST/GET /v1/leases`,
-  `GET/DELETE /v1/leases/{id}`, `POST /v1/leases/{id}/heartbeat`,
-  `GET /v1/budget`, `GET /v1/usage`, `PUT /v1/providers/{name}/quota`.
+- Control plane endpoints (`orchestrator`+ role): `POST/GET /v1/leases`
+  (optional `protocol` and `mode`), `GET/DELETE /v1/leases/{id}`,
+  `POST /v1/leases/{id}/heartbeat`, `GET /v1/budget`, `GET /v1/usage`
+  (filters include `client`, `route`, `job_id`, `lease_id`, `target`, `since`,
+  and `until`, reporting `error_requests`), `PUT /v1/providers/{name}/quota`.
 - Admin endpoints (`admin` role): `PUT/DELETE /v1/providers/{name}/override`,
-  `POST /v1/admin/reload` (in addition to `SIGHUP`), `GET /metrics`.
+  `DELETE /v1/providers/{name}/cooldown`, `POST /v1/admin/reload` (in addition
+  to `SIGHUP`), `GET /metrics`.
 - `GET /health/live` is process liveness (`config_version: 4`).
 - `GET /health/ready` and `/health` return aggregate readiness (`ready`,
   `degraded` when a target is unhealthy or a configured quota window is stale,
@@ -134,9 +139,16 @@ state of the last step tried.
 
 - On local and OpenAI-compatible HTTP paths, preserve the bounded JSON object
   and unknown request fields. Replace the client route name with the destination
-  model, enforce the server-owned policy whenever the OpenRouter Auto profile is
-  configured, and send `User-Agent: octoroute/<version>` on pooled cloud HTTP
-  requests.
+  model, enforce the server-owned policy (with optional `cost_tier`: `low` |
+  `medium` | `high` | `max`, defaulting to `low`) whenever the OpenRouter Auto
+  profile is configured, and send `User-Agent: octoroute/<version>` on pooled
+  cloud HTTP requests.
+- On `POST /v1/messages`, validate and deduplicate `anthropic-beta` (up to 16
+  comma-separated bounded ASCII identifiers) and forward it upstream;
+  malformed or oversized values fail closed with `400`.
+- Target exclusion accepts `X-Octoroute-Exclude-Targets` (canonical) and
+  `X-Octoroute-Exclude` (alias) with `pool:<name>`, `provider:<name>`, or bare
+  `<provider>` values; `X-Octoroute-Exclude-Provider` is deprecated.
 - When a provider configures `profile = "opencode_go"`, require a validated
   per-conversation session ID (from `X-Octoroute-Session`, or fallback
   `x-opencode-session` when `X-Octoroute-Session` is absent) before taking a
@@ -144,9 +156,14 @@ state of the last step tried.
   ID is supplied, and forward that ID upstream in `x-opencode-session`.
 - A configured HTTP provider default (`reasoning_effort`, `temperature`, or
   `max_tokens`) applies only when the adapter permits it and finds no
-  corresponding caller control. Apply a local pool's `default_reasoning_effort`
-  only when the pool declares the `reasoning` capability and the caller supplied
-  no non-null reasoning control.
+  corresponding caller control (on `POST /v1/responses`, mapping to
+  `reasoning.effort`, `temperature`, and `max_output_tokens`). Apply a local
+  pool's `default_reasoning_effort` only when the pool declares the `reasoning`
+  capability and the caller supplied no non-null reasoning control, and supply
+  `default_max_output_tokens` as `max_tokens` on local `/v1/messages` when
+  omitted.
+- `PoolLease` carries the live local HTTP client so atomic config reloads do not
+  disrupt or mismatch in-flight local requests.
 - Serialize an admitted local request once and reuse the same bytes for
   llama.cpp token counting and inference.
 - Forward response status, body bytes, SSE comments/data, `[DONE]`, usage,
@@ -202,6 +219,16 @@ state of the last step tried.
   `stream_options` (`include_usage`), echoed assistant `reasoning_content`,
   empty string `""` `tool` results (while `null` and `[]` fail closed), and
   tool function `strict: false` (`strict: true` fails closed).
+- `parallel_tool_calls: false` translates to `disable_parallel_tool_use: true`
+  on Anthropic `tool_choice` (defaulting `tool_choice` to `{"type": "auto"}`
+  when omitted, and failing closed as `incompatible` when `tools` is absent or
+  `tool_choice` is `"none"`); `parallel_tool_calls: true` uses Anthropic's
+  default; non-boolean values fail closed as `incompatible`.
+- `response_format` accepts `{"type": "text"}` as a no-op and translates
+  `{"type": "json_schema", "json_schema": {"name", "schema", ...}}` into
+  Anthropic `output_config.format` when `strict` is omitted, `null`, or `true`;
+  `strict: false` and missing or invalid schema metadata fail closed as
+  `incompatible`.
 
 ## Codex CLI contract
 
@@ -262,8 +289,19 @@ forced `privacy = "local_only"`, and optional per-client `requests_per_minute`.
   bytes are sent.
 - Local pools declare `probe_mode` (`llama_cpp`, `strata`, `omlx`, or
   `openai_compatible`), `context_admission` (`exact`, `estimate`, or `skip`),
-  and optional `resource_group` references for shared homelab GPU/memory
-  concurrency and loaded-model affinity.
+  `capabilities` (requiring `chat` or `messages`, where `LocalCapability::Messages`
+  enables native `POST /v1/messages` routing), optional `resource_group`
+  references for shared homelab GPU/memory concurrency and loaded-model
+  affinity, and per-member `max_active_sessions` (enforced atomically at both
+  request admission and `POST /v1/leases`). `strategy` on local pools is an
+  optional legacy no-op retained for v4 compatibility.
+- Atomic live reload (`SIGHUP` or `POST /v1/admin/reload`) maintains reload
+  continuity: `PoolLease` carries the live local HTTP client, `FabricMetrics`
+  preserves monotonic counters and routing histogram counts/buckets,
+  `ResourceGroupRegistry` preserves warm `loaded_model` state when
+  `prefer_loaded_model = true`, and background retention sweeps prune inactive
+  (released or expired) `leases` older than `server.usage_retention_days` in
+  bounded batches alongside `usage_events`.
 - HTTP providers require exactly one of `api_key_env` or `api_key_command`.
   Resolved credentials are cached for five minutes and discarded on 401, 403,
   or 407. Commands and `quota.command` pollers run under an allowlisted
@@ -284,7 +322,7 @@ enforces that shape so no runtime code recovers a discriminant with `expect`.
 ```text
 src/
   main.rs                     # startup, SIGHUP reload, telemetry, bounded graceful shutdown
-  cli.rs                      # CLI, v4 config template, and operator control subcommands
+  cli.rs                      # CLI, v4 config template, offline check, and operator control subcommands
   client.rs                   # thin HTTP client for CLI control-plane subcommands
   telemetry.rs
   lib.rs                      # library target the integration tests import
@@ -292,24 +330,24 @@ src/
     auth.rs                   # scoped static client authentication (inference/orchestrator/admin)
     env.rs                    # process + optional dotenv, SecretString
     http_client.rs            # shared pooled rustls cloud client, no redirects
-    request.rs                # schema-preserving request facts (chat, messages, responses)
+    request.rs                # schema-preserving request facts & capability inference (chat, messages, responses)
     fabric/
       anthropic/              # response, shared error, and:
-        request.rs + request/ # fields, messages, tools, params
+        request.rs + request/ # fields, response_format, messages, tools, params
         response.rs + response/ # translation facade, SSE streaming, and usage
         tests.rs + tests/     # one module per translation concern
       codex/                  # adapter, process.rs child execution, events, tests
       config/                 # v4 public types + validation/{pools,targets,fields}
       http/                   # Axum data-plane, control-plane, and admin routes
-      local_pool/             # pool admission + llama.cpp/Strata/oMLX member probes
-      metrics/                # bounded Prometheus registry + live state gauges
+      local_pool/             # pool admission, local /v1/messages, + llama.cpp/Strata/oMLX member probes
+      metrics/                # bounded Prometheus registry, reload continuity, + live state gauges
       provider/               # registry + credential + body + readiness + external_managed
       service/                # service surface + runtime + routing + local/provider steps + control/budget + responses
       state/                  # embedded SQLite WAL state store (leases, quotas, cooldowns, overrides, usage)
       bounded_response.rs     # shared bounded upstream response reader
       http_support.rs         # limits, per-client rate limiting, response guards
       net_guard.rs            # CIDR parsing, connect-time DNS IP guard, local pooled client
-      policy.rs               # privacy, session/job/exclusion headers, tiered route planning
+      policy.rs               # privacy, session/job/exclusion/anthropic-beta headers, tiered route planning
       process_group.rs        # process-group isolation and termination for children
       queue.rs                # bounded priority semaphore for timed concurrency waiting
       quota.rs                # quota evaluation, squeeze curves, sandboxed quota_command

@@ -101,10 +101,10 @@ pub(super) fn validate_local_pools(
                 "fabric.local_pools.status_path",
                 path,
             )?),
-            None => match raw.probe_mode {
-                LocalProbeMode::Strata | LocalProbeMode::Omlx => Some("v1/status".to_string()),
-                LocalProbeMode::LlamaCpp | LocalProbeMode::OpenAiCompatible => None,
-            },
+            None => raw
+                .probe_mode
+                .uses_generic_status()
+                .then(|| "v1/status".to_string()),
         };
 
         let context_safety_tokens = raw
@@ -164,10 +164,12 @@ pub(super) fn validate_local_pools(
             max_queue_depth,
             MAX_QUEUE_DEPTH,
         )?;
-        if !raw.capabilities.contains(&LocalCapability::Chat) {
+        if !raw.capabilities.contains(&LocalCapability::Chat)
+            && !raw.capabilities.contains(&LocalCapability::Messages)
+        {
             return Err(invalid(
                 "fabric.local_pools.capabilities",
-                "must include `chat`",
+                "must include `chat` or `messages`",
             ));
         }
 

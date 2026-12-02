@@ -170,6 +170,12 @@ pub(super) fn validate_providers(
                 "must be greater than zero when configured",
             ));
         }
+        if raw.cost_tier.is_some() && raw.profile != ProviderProfile::OpenRouterAuto {
+            return Err(invalid(
+                "fabric.providers.cost_tier",
+                "cost_tier is accepted only when profile = `open_router_auto`",
+            ));
+        }
 
         let quota = validate_provider_quota(
             raw.quota_command,
@@ -295,6 +301,7 @@ pub(super) fn validate_providers(
             temperature: raw.temperature,
             max_tokens: raw.max_tokens,
             profile: raw.profile,
+            cost_tier: raw.cost_tier,
             quota,
         };
         if providers.insert(name.clone(), provider).is_some() {

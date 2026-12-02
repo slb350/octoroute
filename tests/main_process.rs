@@ -304,6 +304,91 @@ fn replace_required(input: String, anchor: &str, replacement: &str) -> String {
 }
 
 #[cfg(unix)]
+#[test]
+fn offline_check_validates_config_without_opening_db_and_supports_json_mode() {
+    let directory = TempDir::new().expect("temporary directory");
+    let state_db = directory.path().join("never-created.sqlite");
+    let missing_codex = directory.path().join("missing-codex");
+    let config = isolated_config(8081, 0, &missing_codex, &state_db);
+    let config_path = directory.path().join("octoroute.toml");
+    fs::write(&config_path, config).expect("write check config");
+    fs::write(
+        directory.path().join(".env"),
+        "OCTOROUTE_API_KEY=check-client-secret\n",
+    )
+    .expect("write .env");
+
+    // 1. Default output is pretty JSON, exits 0, and does not create `state_db`.
+    let pretty = Command::new(env!("CARGO_BIN_EXE_octoroute"))
+        .arg("--config")
+        .arg(&config_path)
+        .arg("check")
+        .output()
+        .expect("run octoroute check");
+    assert!(
+        pretty.status.success(),
+        "check failed: {}",
+        String::from_utf8_lossy(&pretty.stderr)
+    );
+    let pretty_stdout = String::from_utf8(pretty.stdout).expect("UTF-8 stdout");
+    assert!(
+        pretty_stdout.trim_end().contains('\n'),
+        "default check output must be pretty-printed JSON: {pretty_stdout}"
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_str(&pretty_stdout).expect("valid JSON summary");
+    assert_eq!(parsed["status"], "ok");
+    assert_eq!(parsed["config_version"], 4);
+    assert_eq!(parsed["clients"], 1);
+    assert!(!state_db.exists(), "offline check must not open SQLite");
+
+    // 2. `--json` output is compact single-line JSON.
+    let compact = Command::new(env!("CARGO_BIN_EXE_octoroute"))
+        .arg("--config")
+        .arg(&config_path)
+        .arg("--json")
+        .arg("check")
+        .output()
+        .expect("run octoroute --json check");
+    assert!(compact.status.success());
+    let compact_stdout = String::from_utf8(compact.stdout).expect("UTF-8 stdout");
+    assert!(
+        !compact_stdout.trim_end().contains('\n'),
+        "--json check output must be compact single-line JSON: {compact_stdout}"
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&compact_stdout).expect("compact JSON"),
+        parsed
+    );
+
+    // 3. Missing client secret exits non-zero with CLI error prefix.
+    fs::remove_file(directory.path().join(".env")).expect("remove .env");
+    let missing_secret = Command::new(env!("CARGO_BIN_EXE_octoroute"))
+        .arg("--config")
+        .arg(&config_path)
+        .env_remove("OCTOROUTE_API_KEY")
+        .arg("check")
+        .output()
+        .expect("run octoroute check missing secret");
+    assert!(!missing_secret.status.success());
+    let stderr = String::from_utf8_lossy(&missing_secret.stderr);
+    assert!(
+        stderr.starts_with("octoroute: "),
+        "missing secret stderr lacks CLI prefix: {stderr}"
+    );
+
+    // 4. Invalid TOML config exits non-zero.
+    fs::write(&config_path, "not valid toml = [").expect("write invalid toml");
+    let invalid_toml = Command::new(env!("CARGO_BIN_EXE_octoroute"))
+        .arg("--config")
+        .arg(&config_path)
+        .arg("check")
+        .output()
+        .expect("run octoroute check invalid toml");
+    assert!(!invalid_toml.status.success());
+}
+
+#[cfg(unix)]
 fn send_sigterm(child: &Child) -> io::Result<()> {
     let status = Command::new("/bin/kill")
         .arg("-TERM")

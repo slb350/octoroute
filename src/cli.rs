@@ -41,6 +41,8 @@ pub enum Command {
         #[arg(short, long)]
         output: Option<String>,
     },
+    /// Validate configuration, local pools, and client secrets offline without starting the server.
+    Check,
     /// Inspect live pool, resource-group, and provider quota/lane budgets.
     Budget,
     /// Manage pinned session and native-CLI lane leases.
@@ -58,12 +60,19 @@ pub enum Command {
         #[command(subcommand)]
         action: OverrideCommand,
     },
+    /// Manage reactive 429 provider cooldowns.
+    Cooldown {
+        #[command(subcommand)]
+        action: CooldownCommand,
+    },
     /// Trigger atomic configuration and `.env` reload on the running daemon.
     Reload,
     /// Query passive and reported token usage from the SQLite ledger.
     Usage {
         #[arg(long)]
         client: Option<String>,
+        #[arg(long)]
+        route: Option<String>,
         #[arg(long)]
         job: Option<String>,
         #[arg(long)]
@@ -72,6 +81,8 @@ pub enum Command {
         target: Option<String>,
         #[arg(long)]
         since: Option<String>,
+        #[arg(long)]
+        until: Option<String>,
     },
 }
 
@@ -83,6 +94,10 @@ pub enum LeaseCommand {
         route: String,
         #[arg(long)]
         privacy: Option<String>,
+        #[arg(long)]
+        protocol: Option<String>,
+        #[arg(long)]
+        mode: Option<String>,
         #[arg(long = "exclude")]
         exclude_targets: Vec<String>,
         #[arg(long)]
@@ -156,6 +171,12 @@ pub enum OverrideCommand {
     Clear { provider: String },
 }
 
+#[derive(Subcommand)]
+pub enum CooldownCommand {
+    /// Clear an active reactive 429 cooldown for a provider.
+    Clear { provider: String },
+}
+
 /// Generate template configuration content.
 pub fn generate_config_template() -> &'static str {
     include_str!("../config.toml")
@@ -224,6 +245,45 @@ mod tests {
 
         let cli = Cli::parse_from(["octoroute", "reload"]);
         assert!(matches!(cli.command, Some(Command::Reload)));
+
+        let cli = Cli::parse_from(["octoroute", "check"]);
+        assert!(matches!(cli.command, Some(Command::Check)));
+
+        let cli = Cli::parse_from(["octoroute", "cooldown", "clear", "kimi"]);
+        assert!(matches!(
+            cli.command,
+            Some(Command::Cooldown {
+                action: CooldownCommand::Clear { .. }
+            })
+        ));
+
+        let cli = Cli::parse_from([
+            "octoroute",
+            "usage",
+            "--route",
+            "strata-local",
+            "--until",
+            "2026-12-01T00:00:00Z",
+        ]);
+        assert!(matches!(cli.command, Some(Command::Usage { .. })));
+
+        let cli = Cli::parse_from([
+            "octoroute",
+            "lease",
+            "acquire",
+            "--route",
+            "hybrid-factory",
+            "--protocol",
+            "anthropic-messages",
+            "--mode",
+            "proxy",
+        ]);
+        assert!(matches!(
+            cli.command,
+            Some(Command::Lease {
+                action: LeaseCommand::Acquire { .. }
+            })
+        ));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Fail-closed rejection of request fields without a verified mapping.
 
-use super::{build_request, chat, config, request};
+use super::{build_request, chat, config, request, translate};
 use serde_json::{Value, json};
 
 /// Every OpenAI field without a verified Anthropic mapping is incompatible, so
@@ -18,7 +18,6 @@ fn unmapped_open_ai_fields_fail_closed() {
         "presence_penalty",
         "logit_bias",
         "stream_options",
-        "parallel_tool_calls",
         "user",
         "metadata",
         "service_tier",
@@ -225,4 +224,155 @@ fn stream_options_accepts_boolean_or_null_include_usage_and_rejects_other_types(
     )
     .expect_err("non-boolean include_usage must fail closed");
     assert!(error.is_incompatible());
+}
+
+#[test]
+fn response_format_text_and_null_translate_without_output_config() {
+    for response_format in [
+        Value::Null,
+        json!({"type": "text"}),
+        json!({"type": "text", "ignored_null": null}),
+    ] {
+        let body = translate(chat(json!({"response_format": response_format})));
+        assert!(body.get("output_config").is_none());
+    }
+}
+
+#[test]
+fn response_format_json_schema_translates_to_output_config() {
+    let schema = json!({
+        "type": "object",
+        "properties": {"answer": {"type": "string"}},
+        "required": ["answer"],
+        "additionalProperties": false
+    });
+    for response_format in [
+        json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "answer_schema",
+                "description": "Structured answer",
+                "strict": true,
+                "schema": schema.clone()
+            }
+        }),
+        json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "answer_schema",
+                "description": null,
+                "strict": null,
+                "schema": schema.clone()
+            }
+        }),
+        json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "answer_schema",
+                "schema": schema.clone()
+            }
+        }),
+    ] {
+        let body = translate(chat(json!({"response_format": response_format})));
+        assert_eq!(
+            body["output_config"],
+            json!({
+                "format": {
+                    "type": "json_schema",
+                    "schema": schema
+                }
+            })
+        );
+    }
+}
+
+#[test]
+fn response_format_rejects_invalid_shapes_and_unmapped_fields() {
+    let config = config();
+    let valid_schema = json!({"type": "object", "properties": {"x": {"type": "string"}}});
+    for (label, response_format) in [
+        ("text unknown key", json!({"type": "text", "extra": 1})),
+        ("json_object unsupported", json!({"type": "json_object"})),
+        ("missing type", json!({})),
+        ("non-string type", json!({"type": 123})),
+        ("non-object response_format", json!(["json_schema"])),
+        (
+            "response_format unknown key",
+            json!({
+                "type": "json_schema",
+                "json_schema": {"name": "a", "schema": valid_schema.clone()},
+                "extra": 1
+            }),
+        ),
+        ("missing json_schema", json!({"type": "json_schema"})),
+        (
+            "null json_schema",
+            json!({"type": "json_schema", "json_schema": null}),
+        ),
+        (
+            "non-object json_schema",
+            json!({"type": "json_schema", "json_schema": "schema"}),
+        ),
+        (
+            "json_schema unknown key",
+            json!({
+                "type": "json_schema",
+                "json_schema": {"name": "a", "schema": valid_schema.clone(), "extra": 1}
+            }),
+        ),
+        (
+            "missing name",
+            json!({"type": "json_schema", "json_schema": {"schema": valid_schema.clone()}}),
+        ),
+        (
+            "empty name",
+            json!({
+                "type": "json_schema",
+                "json_schema": {"name": "", "schema": valid_schema.clone()}
+            }),
+        ),
+        (
+            "non-string name",
+            json!({
+                "type": "json_schema",
+                "json_schema": {"name": 123, "schema": valid_schema.clone()}
+            }),
+        ),
+        (
+            "non-string description",
+            json!({
+                "type": "json_schema",
+                "json_schema": {"name": "a", "description": 123, "schema": valid_schema.clone()}
+            }),
+        ),
+        (
+            "strict false",
+            json!({
+                "type": "json_schema",
+                "json_schema": {"name": "a", "strict": false, "schema": valid_schema.clone()}
+            }),
+        ),
+        (
+            "non-boolean strict",
+            json!({
+                "type": "json_schema",
+                "json_schema": {"name": "a", "strict": "true", "schema": valid_schema}
+            }),
+        ),
+        (
+            "null schema",
+            json!({"type": "json_schema", "json_schema": {"name": "a", "schema": null}}),
+        ),
+        (
+            "non-object schema",
+            json!({"type": "json_schema", "json_schema": {"name": "a", "schema": []}}),
+        ),
+    ] {
+        let error = build_request(
+            &config.providers["kimi"],
+            &request(chat(json!({"response_format": response_format}))),
+        )
+        .expect_err(label);
+        assert!(error.is_incompatible(), "{label} must be incompatible");
+    }
 }

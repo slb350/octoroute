@@ -2,6 +2,7 @@ use reqwest::{Client, ClientBuilder, RequestBuilder, Url, redirect::Policy};
 use secrecy::{ExposeSecret, SecretString};
 
 pub(crate) const LOCAL_CHAT_COMPLETIONS_PATH: &str = "v1/chat/completions";
+pub(crate) const LOCAL_MESSAGES_PATH: &str = "v1/messages";
 const USER_AGENT: &str = concat!("octoroute/", env!("CARGO_PKG_VERSION"));
 
 /// Shared builder for Octoroute's pooled cloud HTTP client.

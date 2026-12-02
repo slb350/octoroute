@@ -57,10 +57,19 @@ sudo -u octoroute env CODEX_HOME=/var/lib/octoroute/codex codex doctor --json
 
 ## Build and run
 
+Validate the configuration and environment bindings offline first, then start
+the daemon:
+
 ```bash
 cargo build --locked --release
+target/release/octoroute check --config /opt/octoroute/config.toml
 target/release/octoroute --config /opt/octoroute/config.toml
 ```
+
+`octoroute check` runs static `config_version = 4` validation, checks
+cross-references and CIDR rules, and verifies inbound client and enabled
+local-member environment bindings from `.env` / process env without binding the
+listener or touching `state_db`.
 
 The repository includes example systemd units in `deploy/`.
 [deploy/octoroute.service](../deploy/octoroute.service) sets
@@ -115,8 +124,9 @@ After startup:
 6. send a streaming `worker` request and verify opaque SSE completion;
 7. send `auto` with `X-Octoroute-Privacy: local-only` while local admission is
    unavailable and verify that no provider credential or endpoint is touched;
-8. canary each enabled HTTP (`/v1/chat/completions`, `/v1/messages`,
-   `/v1/responses`) or Codex provider route separately;
+8. canary each enabled HTTP (`/v1/chat/completions`, `/v1/messages` including
+   local pools with `"messages"` capability, `/v1/responses`) or Codex provider
+   route separately;
 9. scrape `/metrics` with an `admin` token and retain request IDs in proxy logs.
 
 Run the repository canary against the deployed listener:
@@ -144,8 +154,9 @@ directing production traffic.
 
 Virtual model names are the client contract. Quota caps, squeeze curves,
 clients, routes, pools, and providers can be updated without restarting
-Octoroute by editing `config.toml` (and `.env` if needed) and triggering an
-atomic reload:
+Octoroute by editing `config.toml` (and `.env` if needed), checking offline with
+`octoroute check --config /opt/octoroute/config.toml`, and triggering an atomic
+reload:
 
 ```bash
 sudo systemctl reload octoroute
@@ -153,7 +164,13 @@ sudo systemctl reload octoroute
 octoroute reload
 ```
 
-Invalid configurations are rejected with the previous runtime kept active.
+Reload continuity preserves active SQLite leases, quotas, cooldowns,
+overrides, monotonic Prometheus counters, warm `loaded_model` affinity on
+`resource_groups` keeping `prefer_loaded_model = true`, and live local HTTP
+clients on in-flight `PoolLease` handles. If an upstream rate-limit event has
+been resolved out of band, clear the active cooldown with
+`octoroute cooldown clear <provider>`. Invalid configurations are rejected with
+the previous runtime kept active.
 Changes to `server.host`, `server.port`, or `server.state_db` log a warning and
 require a full service restart to take effect.
 

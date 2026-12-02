@@ -117,3 +117,102 @@ fn tool_choice_none_without_tools_is_a_no_op() {
     assert!(body.get("tools").is_none(), "no tools were declared");
     assert!(body.get("tool_choice").is_none(), "nothing to choose from");
 }
+
+#[test]
+fn parallel_tool_calls_false_disables_parallel_tool_use_for_compatible_choices() {
+    let tool = json!({
+        "type": "function",
+        "function": {"name": "read_file", "parameters": {"type": "object"}}
+    });
+    for (extra, expected_choice) in [
+        (
+            json!({"tools": [tool.clone()], "parallel_tool_calls": false}),
+            json!({"type": "auto", "disable_parallel_tool_use": true}),
+        ),
+        (
+            json!({"tools": [tool.clone()], "tool_choice": null, "parallel_tool_calls": false}),
+            json!({"type": "auto", "disable_parallel_tool_use": true}),
+        ),
+        (
+            json!({"tools": [tool.clone()], "tool_choice": "auto", "parallel_tool_calls": false}),
+            json!({"type": "auto", "disable_parallel_tool_use": true}),
+        ),
+        (
+            json!({"tools": [tool.clone()], "tool_choice": "required", "parallel_tool_calls": false}),
+            json!({"type": "any", "disable_parallel_tool_use": true}),
+        ),
+        (
+            json!({
+                "tools": [tool],
+                "tool_choice": {"type": "function", "function": {"name": "read_file"}},
+                "parallel_tool_calls": false
+            }),
+            json!({"type": "tool", "name": "read_file", "disable_parallel_tool_use": true}),
+        ),
+    ] {
+        let body = translate(chat(extra));
+        assert_eq!(body["tool_choice"], expected_choice);
+    }
+}
+
+#[test]
+fn parallel_tool_calls_true_or_null_preserves_existing_tool_choice_behavior() {
+    let tool = json!({
+        "type": "function",
+        "function": {"name": "read_file", "parameters": {"type": "object"}}
+    });
+
+    let no_choice = translate(chat(
+        json!({"tools": [tool.clone()], "parallel_tool_calls": true}),
+    ));
+    assert!(no_choice.get("tool_choice").is_none());
+
+    let auto_choice = translate(chat(json!({
+        "tools": [tool.clone()],
+        "tool_choice": "auto",
+        "parallel_tool_calls": true
+    })));
+    assert_eq!(auto_choice["tool_choice"], json!({"type": "auto"}));
+
+    let none_choice = translate(chat(json!({
+        "tools": [tool.clone()],
+        "tool_choice": "none",
+        "parallel_tool_calls": true
+    })));
+    assert_eq!(none_choice["tool_choice"], json!({"type": "none"}));
+
+    let null_parallel = translate(chat(json!({
+        "tools": [tool],
+        "tool_choice": "auto",
+        "parallel_tool_calls": null
+    })));
+    assert_eq!(null_parallel["tool_choice"], json!({"type": "auto"}));
+
+    let no_tools_true = translate(chat(json!({"parallel_tool_calls": true})));
+    assert!(no_tools_true.get("tools").is_none());
+    assert!(no_tools_true.get("tool_choice").is_none());
+
+    let no_tools_null = translate(chat(json!({"parallel_tool_calls": null})));
+    assert!(no_tools_null.get("tools").is_none());
+    assert!(no_tools_null.get("tool_choice").is_none());
+}
+
+#[test]
+fn parallel_tool_calls_rejects_invalid_values_and_incompatible_combinations() {
+    let config = config();
+    let tool = json!({
+        "type": "function",
+        "function": {"name": "read_file", "parameters": {"type": "object"}}
+    });
+    for invalid in [
+        json!({"parallel_tool_calls": false}),
+        json!({"tools": null, "parallel_tool_calls": false}),
+        json!({"parallel_tool_calls": "false"}),
+        json!({"tools": [tool.clone()], "parallel_tool_calls": 0}),
+        json!({"tools": [tool], "tool_choice": "none", "parallel_tool_calls": false}),
+    ] {
+        let error = build_request(&config.providers["kimi"], &request(chat(invalid.clone())))
+            .expect_err("invalid or incompatible parallel_tool_calls must fail closed");
+        assert!(error.is_incompatible(), "{invalid} must be incompatible");
+    }
+}

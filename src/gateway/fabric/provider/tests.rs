@@ -69,3 +69,365 @@ fn an_unprobed_cache_has_no_verdict_to_reuse() {
     );
     assert_eq!(cached.state, ProviderAdmissionState::Unavailable);
 }
+
+mod responses_defaults {
+    use super::super::body::{ProviderRequestError, build_open_ai_responses_body};
+    use super::super::{ProviderAdmissionOutcome, ProviderDispatch, ProviderRegistry};
+    use crate::gateway::{
+        env::Environment,
+        fabric::{
+            ProviderConfig, ProviderCredentialConfig, ProviderProfile, ProviderProtocol,
+            ProviderRuntimeConfig, ReasoningEffort, metrics::FabricMetrics, queue::RoutePriority,
+        },
+        request::{GatewayRequest, InboundProtocol},
+    };
+    use reqwest::Url;
+    use secrecy::SecretString;
+    use serde_json::{Value, json};
+    use std::{collections::BTreeMap, sync::Arc};
+
+    #[derive(Debug, Clone, Copy)]
+    struct ResponsesTestEnv;
+
+    impl Environment for ResponsesTestEnv {
+        fn get(&self, name: &str) -> Option<SecretString> {
+            (name == "OPENAI_RESPONSES_KEY")
+                .then(|| SecretString::from("responses-test-key".to_string()))
+        }
+    }
+
+    fn responses_provider(
+        reasoning_effort: Option<ReasoningEffort>,
+        temperature: Option<f64>,
+        max_tokens: Option<u32>,
+    ) -> ProviderConfig {
+        let mut config =
+            crate::gateway::fabric::test_support::example_config().providers["zai"].clone();
+        config.name = "openai-responses".to_string();
+        config.model = "gpt-5.4".to_string();
+        config.reasoning_effort = reasoning_effort;
+        config.temperature = temperature;
+        config.max_tokens = max_tokens;
+        config.profile = ProviderProfile::Passthrough;
+        config.runtime = ProviderRuntimeConfig::Http {
+            endpoint: Url::parse("https://api.openai.com/v1").expect("valid URL"),
+            protocol: ProviderProtocol::OpenAiResponses,
+            credential: ProviderCredentialConfig::Environment("OPENAI_RESPONSES_KEY".to_string()),
+        };
+        config
+    }
+
+    fn responses_request(body: Value) -> GatewayRequest {
+        GatewayRequest::parse_for_protocol(
+            &serde_json::to_vec(&body).expect("request JSON"),
+            InboundProtocol::OpenAiResponses,
+        )
+        .expect("responses request")
+    }
+
+    fn built_responses_body(config: &ProviderConfig, body: Value) -> Value {
+        let bytes = build_open_ai_responses_body(config, &responses_request(body))
+            .expect("responses provider body");
+        serde_json::from_slice(&bytes).expect("responses JSON")
+    }
+
+    #[test]
+    fn responses_defaults_apply_when_omitted_or_null_and_preserve_caller_controls() {
+        let provider = responses_provider(Some(ReasoningEffort::High), Some(0.4), Some(2_048));
+
+        let omitted = built_responses_body(
+            &provider,
+            json!({
+                "model": "cloud-sota",
+                "input": "hello"
+            }),
+        );
+        assert_eq!(omitted["model"], "gpt-5.4");
+        assert_eq!(omitted["reasoning"], json!({"effort": "high"}));
+        assert_eq!(omitted["temperature"], 0.4);
+        assert_eq!(omitted["max_output_tokens"], 2_048);
+
+        let nulls = built_responses_body(
+            &provider,
+            json!({
+                "model": "cloud-sota",
+                "input": "hello",
+                "reasoning": null,
+                "temperature": null,
+                "max_output_tokens": null
+            }),
+        );
+        assert_eq!(nulls["reasoning"], json!({"effort": "high"}));
+        assert_eq!(nulls["temperature"], 0.4);
+        assert_eq!(nulls["max_output_tokens"], 2_048);
+
+        let caller = built_responses_body(
+            &provider,
+            json!({
+                "model": "cloud-sota",
+                "input": "hello",
+                "reasoning": {"effort": "low", "summary": "concise"},
+                "temperature": 0.1,
+                "max_output_tokens": 512
+            }),
+        );
+        assert_eq!(
+            caller["reasoning"],
+            json!({"effort": "low", "summary": "concise"})
+        );
+        assert_eq!(caller["temperature"], 0.1);
+        assert_eq!(caller["max_output_tokens"], 512);
+
+        let unconfigured = responses_provider(None, None, None);
+        let plain = built_responses_body(
+            &unconfigured,
+            json!({"model": "cloud-sota", "input": "hello"}),
+        );
+        assert!(plain.get("reasoning").is_none());
+        assert!(plain.get("temperature").is_none());
+        assert!(plain.get("max_output_tokens").is_none());
+    }
+
+    #[test]
+    fn responses_non_finite_temperature_fails_serialization() {
+        let provider = responses_provider(None, Some(f64::NAN), None);
+        let result = build_open_ai_responses_body(
+            &provider,
+            &responses_request(json!({"model": "cloud-sota", "input": "hello"})),
+        );
+        assert!(matches!(result, Err(ProviderRequestError::Serialization)));
+    }
+
+    #[tokio::test]
+    async fn responses_registry_admission_applies_provider_defaults() {
+        let mut fabric_config = crate::gateway::fabric::test_support::example_config();
+        let provider = responses_provider(Some(ReasoningEffort::Medium), Some(0.5), Some(1_024));
+        fabric_config.providers = BTreeMap::from([(provider.name.clone(), provider)]);
+        let metrics = Arc::new(FabricMetrics::new(&fabric_config));
+        let registry = ProviderRegistry::new(
+            &fabric_config.providers,
+            Arc::new(ResponsesTestEnv),
+            metrics,
+            crate::gateway::fabric::test_support::shared_http_client(),
+        )
+        .expect("provider registry");
+
+        let req = responses_request(json!({
+            "model": "cloud-sota",
+            "input": "hello"
+        }));
+        let ProviderAdmissionOutcome::Admitted(lease) = registry
+            .try_admit(
+                "openai-responses",
+                &req,
+                ReasoningEffort::Low,
+                RoutePriority::Normal,
+                None,
+                None,
+                Some("ignored-beta"),
+            )
+            .await
+            .expect("responses admit")
+        else {
+            panic!("openai-responses must admit");
+        };
+
+        let (ProviderDispatch::Http(dispatch), _, _) = lease.into_transport_parts() else {
+            panic!("expected HTTP dispatch");
+        };
+        assert!(dispatch.anthropic_beta.is_none());
+        let body: Value = serde_json::from_slice(&dispatch.body).expect("dispatched JSON");
+        assert_eq!(body["model"], "gpt-5.4");
+        assert_eq!(body["reasoning"], json!({"effort": "medium"}));
+        assert_eq!(body["temperature"], 0.5);
+        assert_eq!(body["max_output_tokens"], 1_024);
+    }
+}
+
+mod openrouter_cost_tier {
+    use super::super::body::build_open_ai_body;
+    use crate::gateway::{
+        fabric::{
+            OpenRouterCostTier, ProviderConfig, ProviderCredentialConfig, ProviderProfile,
+            ProviderProtocol, ProviderRuntimeConfig,
+        },
+        request::{GatewayRequest, InboundProtocol},
+    };
+    use reqwest::Url;
+    use serde_json::{Value, json};
+
+    fn openrouter_provider(cost_tier: Option<OpenRouterCostTier>) -> ProviderConfig {
+        let mut config =
+            crate::gateway::fabric::test_support::example_config().providers["openrouter"].clone();
+        config.profile = ProviderProfile::OpenRouterAuto;
+        config.cost_tier = cost_tier;
+        config.runtime = ProviderRuntimeConfig::Http {
+            endpoint: Url::parse("https://openrouter.ai/api/v1").expect("valid URL"),
+            protocol: ProviderProtocol::OpenAi,
+            credential: ProviderCredentialConfig::Environment("OPENROUTER_API_KEY".to_string()),
+        };
+        config
+    }
+
+    fn chat_request(body: Value) -> GatewayRequest {
+        GatewayRequest::parse_for_protocol(
+            &serde_json::to_vec(&body).expect("request JSON"),
+            InboundProtocol::ChatCompletions,
+        )
+        .expect("chat request")
+    }
+
+    #[test]
+    fn openrouter_auto_defaults_cost_tier_to_low_and_honors_configured_tier() {
+        let req = chat_request(json!({
+            "model": "auto-route",
+            "messages": [{"role": "user", "content": "hi"}],
+            "plugins": [{"id": "auto-router", "cost_tier": "max", "allowed_models": ["foo"]}]
+        }));
+
+        for (configured, expected) in [
+            (None, "low"),
+            (Some(OpenRouterCostTier::Medium), "medium"),
+            (Some(OpenRouterCostTier::High), "high"),
+            (Some(OpenRouterCostTier::Max), "max"),
+        ] {
+            let provider = openrouter_provider(configured);
+            let bytes = build_open_ai_body(&provider, &req).expect("openrouter body");
+            let built: Value = serde_json::from_slice(&bytes).expect("openrouter JSON");
+            assert_eq!(
+                built["plugins"],
+                json!([{"id": "auto-router", "cost_tier": expected}]),
+                "configured={configured:?}"
+            );
+        }
+    }
+}
+
+mod anthropic_beta_dispatch {
+    use super::super::{ProviderAdmissionOutcome, ProviderDispatch, ProviderRegistry};
+    use crate::gateway::{
+        env::Environment,
+        fabric::{
+            ProviderConfig, ProviderCredentialConfig, ProviderProfile, ProviderProtocol,
+            ProviderRuntimeConfig, ReasoningEffort, metrics::FabricMetrics, queue::RoutePriority,
+        },
+        request::{GatewayRequest, InboundProtocol},
+    };
+    use reqwest::Url;
+    use secrecy::SecretString;
+    use serde_json::json;
+    use std::{collections::BTreeMap, sync::Arc};
+
+    struct TestEnv;
+    impl Environment for TestEnv {
+        fn get(&self, name: &str) -> Option<SecretString> {
+            matches!(name, "KIMI_KEY" | "ZAI_KEY")
+                .then(|| SecretString::from("test-key".to_string()))
+        }
+    }
+
+    fn http_provider(name: &str, protocol: ProviderProtocol, key_env: &str) -> ProviderConfig {
+        let mut cfg =
+            crate::gateway::fabric::test_support::example_config().providers["kimi"].clone();
+        cfg.name = name.to_string();
+        cfg.profile = ProviderProfile::Passthrough;
+        cfg.runtime = ProviderRuntimeConfig::Http {
+            endpoint: Url::parse("https://example.invalid/v1").expect("url"),
+            protocol,
+            credential: ProviderCredentialConfig::Environment(key_env.to_string()),
+        };
+        cfg
+    }
+
+    #[tokio::test]
+    async fn anthropic_beta_only_carries_for_native_anthropic_passthrough() {
+        let mut fabric_config = crate::gateway::fabric::test_support::example_config();
+        fabric_config.providers = BTreeMap::from([
+            (
+                "kimi".to_string(),
+                http_provider("kimi", ProviderProtocol::Anthropic, "KIMI_KEY"),
+            ),
+            (
+                "zai".to_string(),
+                http_provider("zai", ProviderProtocol::OpenAi, "ZAI_KEY"),
+            ),
+        ]);
+        let metrics = Arc::new(FabricMetrics::new(&fabric_config));
+        let registry = ProviderRegistry::new(
+            &fabric_config.providers,
+            Arc::new(TestEnv),
+            metrics,
+            crate::gateway::fabric::test_support::shared_http_client(),
+        )
+        .expect("registry");
+
+        let msg_req = GatewayRequest::parse_for_protocol(
+            &serde_json::to_vec(&json!({
+                "model": "anthropic-direct",
+                "max_tokens": 128,
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .expect("json"),
+            InboundProtocol::AnthropicMessages,
+        )
+        .expect("messages req");
+        let ProviderAdmissionOutcome::Admitted(native_lease) = registry
+            .try_admit(
+                "kimi",
+                &msg_req,
+                ReasoningEffort::Medium,
+                RoutePriority::Normal,
+                None,
+                None,
+                Some("beta-1,beta-2"),
+            )
+            .await
+            .expect("native admit")
+        else {
+            panic!("kimi native admit");
+        };
+        let (ProviderDispatch::Http(native_dispatch), _, _) = native_lease.into_transport_parts()
+        else {
+            panic!("http dispatch");
+        };
+        assert_eq!(
+            native_dispatch.anthropic_beta.as_deref(),
+            Some("beta-1,beta-2")
+        );
+
+        let chat_req = GatewayRequest::parse_for_protocol(
+            &serde_json::to_vec(&json!({
+                "model": "anthropic-direct",
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .expect("json"),
+            InboundProtocol::ChatCompletions,
+        )
+        .expect("chat req");
+
+        for provider in ["kimi", "zai"] {
+            let ProviderAdmissionOutcome::Admitted(lease) = registry
+                .try_admit(
+                    provider,
+                    &chat_req,
+                    ReasoningEffort::Medium,
+                    RoutePriority::Normal,
+                    None,
+                    None,
+                    Some("should-drop"),
+                )
+                .await
+                .expect("chat admit")
+            else {
+                panic!("{provider} chat admit");
+            };
+            let (ProviderDispatch::Http(dispatch), _, _) = lease.into_transport_parts() else {
+                panic!("http dispatch");
+            };
+            assert!(
+                dispatch.anthropic_beta.is_none(),
+                "{provider} must not forward anthropic-beta for chat completions"
+            );
+        }
+    }
+}

@@ -181,4 +181,90 @@ async fn run_control_command_dispatches_budget_errors_and_release_usage_fields()
         let body: Value = serde_json::from_slice(&reqs.last().expect("last").body).expect("json");
         assert_eq!(body.get("usage").is_some(), expect_usage);
     }
+
+    // Cooldown clear dispatches DELETE /v1/providers/{name}/cooldown.
+    Mock::given(method("DELETE"))
+        .and(path("/v1/providers/kimi/cooldown"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"provider": "kimi", "cleared": true})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    run_control_command(
+        &cfg_path,
+        Some(&server.uri()),
+        None,
+        true,
+        Command::Cooldown {
+            action: CooldownCommand::Clear {
+                provider: "kimi".to_string(),
+            },
+        },
+    )
+    .await
+    .expect("cooldown clear succeeds");
+
+    // Lease acquire sends normalized protocol and mode fields.
+    Mock::given(method("POST"))
+        .and(path("/v1/leases"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"lease_id": "ls-1"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    run_control_command(
+        &cfg_path,
+        Some(&server.uri()),
+        None,
+        true,
+        Command::Lease {
+            action: LeaseCommand::Acquire {
+                route: "hybrid-factory".to_string(),
+                privacy: None,
+                protocol: Some("anthropic-messages".to_string()),
+                mode: Some("proxy".to_string()),
+                exclude_targets: Vec::new(),
+                job: None,
+                ttl: None,
+                lease_id: None,
+            },
+        },
+    )
+    .await
+    .expect("lease acquire succeeds");
+    let reqs = server.received_requests().await.expect("requests");
+    let lease_body: Value = serde_json::from_slice(&reqs.last().expect("last").body).expect("json");
+    assert_eq!(lease_body["protocol"], "anthropic_messages");
+    assert_eq!(lease_body["mode"], "proxy");
+
+    // Usage query forwards route and until query parameters.
+    Mock::given(method("GET"))
+        .and(path("/v1/usage"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"totals": {"requests": 0}})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    run_control_command(
+        &cfg_path,
+        Some(&server.uri()),
+        None,
+        true,
+        Command::Usage {
+            client: None,
+            route: Some("strata-local".to_string()),
+            job: None,
+            lease: None,
+            target: None,
+            since: None,
+            until: Some("2026-12-01T00:00:00Z".to_string()),
+        },
+    )
+    .await
+    .expect("usage succeeds");
+    let reqs = server.received_requests().await.expect("requests");
+    let last_url = &reqs.last().expect("last").url;
+    assert_eq!(
+        last_url.query(),
+        Some("route=strata-local&until=2026-12-01T00%3A00%3A00Z")
+    );
 }

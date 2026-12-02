@@ -35,16 +35,19 @@ mod usage_tap_tests;
 pub use config::{
     ClientConfig, ContextAdmissionMode, FABRIC_CONFIG_VERSION, FabricConfig, FabricConfigError,
     FabricObservabilityConfig, FabricServerConfig, FallbackTrigger, LocalCapability,
-    LocalMemberConfig, LocalPoolConfig, LocalProbeMode, PinPolicy, PoolStrategy, ProviderConfig,
-    ProviderCredentialConfig, ProviderKind, ProviderProfile, ProviderProtocol, ProviderQuotaConfig,
-    ProviderRuntimeConfig, QuotaSqueezeStep, QuotaStalePolicy, QuotaWindowConfig, ReasoningEffort,
-    RoutePrivacy, RouteTarget, RouteTier, TierStrategy, VirtualRoute,
+    LocalMemberConfig, LocalPoolConfig, LocalProbeMode, OpenRouterCostTier, PinPolicy,
+    PoolStrategy, ProviderConfig, ProviderCredentialConfig, ProviderKind, ProviderProfile,
+    ProviderProtocol, ProviderQuotaConfig, ProviderRuntimeConfig, QuotaSqueezeStep,
+    QuotaStalePolicy, QuotaWindowConfig, ReasoningEffort, RoutePrivacy, RouteTarget, RouteTier,
+    TierStrategy, VirtualRoute,
 };
 pub use http::{fabric_gateway_app, fabric_gateway_app_from_arc};
 pub use local_pool::{
-    LlamaCppPool, LlamaCppPoolBuildError, PoolAdmissionOutcome, PoolAdmissionState, PoolLease,
+    LlamaCppPool, LlamaCppPoolBuildError, LocalPool, LocalPoolBuildError, PoolAdmissionOutcome,
+    PoolAdmissionState, PoolLease,
 };
 pub use net_guard::{IpCidr, IpCidrParseError, LocalClientBuildError, LocalIpPolicy};
+pub(crate) use policy::is_bounded_identifier;
 pub use policy::{
     FabricRouteError, PrivacyDirective, PrivacyDirectiveError, RequestDirectives,
     RequestDirectivesError, RoutePlan,
@@ -56,7 +59,8 @@ pub use provider::{
 pub use queue::RoutePriority;
 pub use resource_group::ResourceGroupConfig;
 pub use service::{
-    FabricGatewayService, FabricGatewayServiceBuildError, FabricReadiness, ReloadError,
+    FabricGatewayService, FabricGatewayServiceBuildError, FabricReadiness, OfflineCheckSummary,
+    ReloadError, check_config_offline,
 };
 pub use state::{StateStore, StateStoreError};
 pub use transport::{

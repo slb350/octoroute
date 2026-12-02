@@ -151,8 +151,8 @@ fn cloud_only_route_rejects_local_only_header() {
 #[test]
 fn low_reasoning_is_a_supported_policy_value() {
     let input = config_with(
-        "strategy = \"least_loaded\"\ndefault_reasoning_effort = \"medium\"",
-        "strategy = \"least_loaded\"\ndefault_reasoning_effort = \"low\"",
+        "capabilities = [\"chat\", \"stream\", \"tools\", \"structured_output\", \"reasoning\"]\ndefault_reasoning_effort = \"medium\"",
+        "capabilities = [\"chat\", \"stream\", \"tools\", \"structured_output\", \"reasoning\"]\ndefault_reasoning_effort = \"low\"",
     );
     let config = FabricConfig::from_toml(&input).expect("low must parse");
     assert_eq!(
@@ -593,3 +593,5 @@ fn scoped_clients_validate_allowed_routes_and_resource_groups_cross_reference() 
     let parsed = FabricConfig::from_toml(&opencode_http).expect("opencode_go valid on HTTP");
     assert_eq!(parsed.providers["zai"].profile, ProviderProfile::OpenCodeGo);
 }
+
+mod v4_2;

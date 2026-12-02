@@ -36,16 +36,19 @@ pub(crate) struct NewUsageEvent {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct UsageFilter {
     pub(crate) client: Option<String>,
+    pub(crate) route: Option<String>,
     pub(crate) job_id: Option<String>,
     pub(crate) lease_id: Option<String>,
     pub(crate) target: Option<String>,
     pub(crate) since: Option<i64>,
+    pub(crate) until: Option<i64>,
 }
 
 /// Aggregated token & turn counters for one grouping key or overall query.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub(crate) struct UsageAggregate {
     pub(crate) requests: u64,
+    pub(crate) error_requests: u64,
     pub(crate) input_tokens: u64,
     pub(crate) output_tokens: u64,
     pub(crate) cache_read_tokens: u64,
@@ -158,6 +161,7 @@ impl StateStore {
         let mut sql = String::from(
             "SELECT client_name, target_kind, target_name, model,
                     COUNT(*),
+                    COALESCE(SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(input_tokens), 0),
                     COALESCE(SUM(output_tokens), 0),
                     COALESCE(SUM(cache_read_tokens), 0),
@@ -165,8 +169,8 @@ impl StateStore {
                     COALESCE(SUM(duration_ms), 0)
              FROM usage_events",
         );
-        let mut clauses: Vec<String> = Vec::with_capacity(6);
-        let mut bound: Vec<SqlValue> = Vec::with_capacity(6);
+        let mut clauses: Vec<String> = Vec::with_capacity(8);
+        let mut bound: Vec<SqlValue> = Vec::with_capacity(8);
 
         let mut push_eq = |col: &str, value: SqlValue| {
             bound.push(value);
@@ -174,6 +178,9 @@ impl StateStore {
         };
         if let Some(client) = &filter.client {
             push_eq("client_name", SqlValue::Text(client.clone()));
+        }
+        if let Some(route) = &filter.route {
+            push_eq("route", SqlValue::Text(route.clone()));
         }
         if let Some(job_id) = &filter.job_id {
             push_eq("job_id", SqlValue::Text(job_id.clone()));
@@ -190,6 +197,10 @@ impl StateStore {
         if let Some(since) = filter.since {
             bound.push(SqlValue::Integer(since));
             clauses.push(format!("ts >= ?{}", bound.len()));
+        }
+        if let Some(until) = filter.until {
+            bound.push(SqlValue::Integer(until));
+            clauses.push(format!("ts <= ?{}", bound.len()));
         }
         if !clauses.is_empty() {
             sql.push_str(" WHERE ");
@@ -212,11 +223,12 @@ impl StateStore {
                 let model: String = row.get(3)?;
                 let totals = UsageAggregate {
                     requests: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
-                    input_tokens: u64::try_from(row.get::<_, i64>(5)?).unwrap_or(0),
-                    output_tokens: u64::try_from(row.get::<_, i64>(6)?).unwrap_or(0),
-                    cache_read_tokens: u64::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
-                    cache_write_tokens: u64::try_from(row.get::<_, i64>(8)?).unwrap_or(0),
-                    total_duration_ms: u64::try_from(row.get::<_, i64>(9)?).unwrap_or(0),
+                    error_requests: u64::try_from(row.get::<_, i64>(5)?).unwrap_or(0),
+                    input_tokens: u64::try_from(row.get::<_, i64>(6)?).unwrap_or(0),
+                    output_tokens: u64::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
+                    cache_read_tokens: u64::try_from(row.get::<_, i64>(8)?).unwrap_or(0),
+                    cache_write_tokens: u64::try_from(row.get::<_, i64>(9)?).unwrap_or(0),
+                    total_duration_ms: u64::try_from(row.get::<_, i64>(10)?).unwrap_or(0),
                 };
                 Ok(UsageBreakdownRow {
                     client,
@@ -232,6 +244,9 @@ impl StateStore {
         for row in rows {
             let entry = row.map_err(StateStoreError::Sqlite)?;
             totals.requests = totals.requests.saturating_add(entry.totals.requests);
+            totals.error_requests = totals
+                .error_requests
+                .saturating_add(entry.totals.error_requests);
             totals.input_tokens = totals
                 .input_tokens
                 .saturating_add(entry.totals.input_tokens);
@@ -258,6 +273,7 @@ impl StateStore {
         flush_usage_queue_locked(&mut conn, &self.inner.usage_queue)?;
         conn.query_row(
             "SELECT COUNT(*),
+                    COALESCE(SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(input_tokens), 0),
                     COALESCE(SUM(output_tokens), 0),
                     COALESCE(SUM(cache_read_tokens), 0),
@@ -269,11 +285,12 @@ impl StateStore {
             |row| {
                 Ok(UsageAggregate {
                     requests: u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
-                    input_tokens: u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
-                    output_tokens: u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
-                    cache_read_tokens: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
-                    cache_write_tokens: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
-                    total_duration_ms: u64::try_from(row.get::<_, i64>(5)?).unwrap_or(0),
+                    error_requests: u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
+                    input_tokens: u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
+                    output_tokens: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+                    cache_read_tokens: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
+                    cache_write_tokens: u64::try_from(row.get::<_, i64>(5)?).unwrap_or(0),
+                    total_duration_ms: u64::try_from(row.get::<_, i64>(6)?).unwrap_or(0),
                 })
             },
         )

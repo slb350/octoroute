@@ -6,16 +6,18 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use thiserror::Error;
 
+const LEASE_PRUNE_BATCH_SIZE: i64 = 1_000;
+
 /// Whether a lease routes inference through Octoroute or tracks a native CLI lane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum LeaseMode {
+pub enum LeaseMode {
     Proxy,
     Native,
 }
 
 impl LeaseMode {
-    pub(crate) const fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Proxy => "proxy",
             Self::Native => "native",
@@ -49,6 +51,7 @@ pub(crate) struct NewLeaseRequest {
     pub(crate) now_secs: i64,
     pub(crate) ttl_secs: i64,
     pub(crate) target_max_sessions: usize,
+    pub(crate) member_max_sessions: Option<usize>,
     pub(crate) group_max_sessions: Option<usize>,
 }
 
@@ -100,6 +103,8 @@ pub(crate) struct LeaseReleaseReport {
 pub(crate) enum LeaseAcquireError {
     #[error("target lane capacity is full")]
     TargetBusy,
+    #[error("member lane capacity is full")]
+    MemberBusy,
     #[error("resource group lane capacity is full")]
     ResourceGroupBusy,
     #[error("lease identifier is already active")]
@@ -128,7 +133,7 @@ pub(crate) struct RebindLeaseTarget<'a> {
 }
 
 impl StateStore {
-    /// Atomically acquire one lane lease if both target and resource-group limits have capacity.
+    /// Atomically acquire one lane lease if target, optional member, and resource-group limits have capacity.
     pub(crate) fn try_acquire_lease(
         &self,
         req: &NewLeaseRequest,
@@ -160,6 +165,23 @@ impl StateStore {
             .map_err(StateStoreError::Sqlite)?;
         if usize::try_from(active_target).unwrap_or(usize::MAX) >= req.target_max_sessions {
             return Err(LeaseAcquireError::TargetBusy);
+        }
+
+        if let (Some(member), Some(member_limit)) =
+            (req.member_name.as_deref(), req.member_max_sessions)
+        {
+            let active_member: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM leases \
+                     WHERE target_kind = ?1 AND target_name = ?2 AND member_name = ?3 \
+                       AND released_at IS NULL AND expires_at > ?4",
+                    params![req.target_kind, req.target_name, member, req.now_secs],
+                    |row| row.get(0),
+                )
+                .map_err(StateStoreError::Sqlite)?;
+            if usize::try_from(active_member).unwrap_or(usize::MAX) >= member_limit {
+                return Err(LeaseAcquireError::MemberBusy);
+            }
         }
 
         if let (Some(group), Some(limit)) = (&req.resource_group, req.group_max_sessions) {
@@ -446,7 +468,39 @@ impl StateStore {
         Ok(self.active_lease_summary(now_secs)?.by_target)
     }
 
-    /// Count active leases by both target and hardware `resource_group` in one covering partial-index scan.
+    /// Count active leases per member for one local pool (`member_name -> count`) via `idx_leases_open_target`.
+    pub(crate) fn active_pool_member_counts(
+        &self,
+        pool_name: &str,
+        now_secs: i64,
+    ) -> Result<BTreeMap<String, usize>, StateStoreError> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT member_name, COUNT(*)
+                 FROM leases
+                 WHERE target_kind = 'pool' AND target_name = ?1
+                   AND member_name IS NOT NULL
+                   AND released_at IS NULL AND expires_at > ?2
+                 GROUP BY member_name",
+            )
+            .map_err(StateStoreError::Sqlite)?;
+        let rows = stmt
+            .query_map(params![pool_name, now_secs], |row| {
+                let member: String = row.get(0)?;
+                let count: i64 = row.get(1)?;
+                Ok((member, usize::try_from(count).unwrap_or(usize::MAX)))
+            })
+            .map_err(StateStoreError::Sqlite)?;
+        let mut counts = BTreeMap::new();
+        for row in rows {
+            let (member, count) = row.map_err(StateStoreError::Sqlite)?;
+            counts.insert(member, count);
+        }
+        Ok(counts)
+    }
+
+    /// Count active leases by target and hardware `resource_group` in one covering partial-index scan.
     pub(crate) fn active_lease_summary(
         &self,
         now_secs: i64,
@@ -479,6 +533,36 @@ impl StateStore {
             }
         }
         Ok(counts)
+    }
+
+    /// Delete released or expired leases older than `cutoff_secs` in bounded batches,
+    /// releasing the SQLite lock between batches.
+    pub fn prune_inactive_leases_older_than(
+        &self,
+        cutoff_secs: i64,
+    ) -> Result<usize, StateStoreError> {
+        let mut total_deleted = 0usize;
+        loop {
+            let deleted = {
+                let conn = self.lock();
+                conn.execute(
+                    "DELETE FROM leases
+                     WHERE lease_id IN (
+                         SELECT lease_id FROM leases
+                         WHERE (released_at IS NOT NULL AND released_at < ?1)
+                            OR (released_at IS NULL AND expires_at < ?1)
+                         LIMIT ?2
+                     )",
+                    params![cutoff_secs, LEASE_PRUNE_BATCH_SIZE],
+                )
+                .map_err(StateStoreError::Sqlite)?
+            };
+            total_deleted = total_deleted.saturating_add(deleted);
+            if deleted < usize::try_from(LEASE_PRUNE_BATCH_SIZE).unwrap_or(1_000) {
+                break;
+            }
+        }
+        Ok(total_deleted)
     }
 }
 
