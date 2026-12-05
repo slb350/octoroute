@@ -133,7 +133,7 @@ readiness_timeout_ms = 30000
 # reasoning_effort = "high"
 # temperature = 0.2
 # profile = "open_router_auto"  # open_ai only; or "opencode_go" for OpenCode Go HTTP providers
-# cost_tier = "low"             # open_router_auto only: low | medium | high | max (default "low")
+# cost_tier = "low"             # open_router_auto only: low | medium | high | max (default "low"; OpenRouter routes max as high)
 
 # Optional quota poller & hysteresis/squeeze windows
 # quota_command = ["/usr/local/bin/check-kimi-quota"]
@@ -153,7 +153,9 @@ squeeze = [
 
 Setting `profile = "open_router_auto"` enforces the server-owned `auto-router`
 plugin policy with optional `cost_tier` (`low` | `medium` | `high` | `max`,
-defaulting to `"low"`); setting `cost_tier` on any other profile or provider
+defaulting to `"low"`; OpenRouter's Auto Router guide documents `low`,
+`medium`, and `high` and says it still accepts `max` but routes it as `high`);
+setting `cost_tier` on any other profile or provider
 kind fails validation. Setting `profile = "opencode_go"` on an HTTP provider
 requires a validated per-conversation session ID (`X-Octoroute-Session` or
 fallback `x-opencode-session`) before taking a permit or resolving credentials,

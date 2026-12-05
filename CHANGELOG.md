@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Documentation
+
+- **OpenRouter `cost_tier = "max"`:** documented that OpenRouter's Auto Router
+  guide now lists only `low`, `medium`, and `high` and routes `max` as `high`,
+  and corrected a code comment that described `max` as the most expensive
+  percentile band. Configuration and wire behavior are unchanged.
+
 ## [4.2.0] - 2026-12-01
 
 ### Added
