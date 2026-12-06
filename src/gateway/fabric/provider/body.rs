@@ -14,7 +14,9 @@ const OPENROUTER_AUTO_PLUGIN: &str = "auto-router";
 /// the 9 this profile has always written. It keeps models up to roughly the
 /// 20th cost percentile. Its replacement `cost_tier` selects percentile bands,
 /// and `low` is `[0, 20)`, so `low` carries the same policy onto the current
-/// parameter. `max` is `[80, 100]`, the most expensive models.
+/// parameter. The API reference still lists `max` as `[80, 100]`, but the Auto
+/// Router guide documents only `low`, `medium`, and `high` and says `xhigh`
+/// and `max` are still accepted and route as `high`.
 const OPENROUTER_COST_TIER: &str = "low";
 /// Client-controlled Auto Router steering fields removed from the plugin.
 ///
