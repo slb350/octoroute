@@ -11,6 +11,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Refresh the lockfile with 16 MSRV-compatible updates, led by `rustls`
+  0.23.46 → 0.23.48 (TLS 1.3 early-data record-boundary and QUIC
+  session-ticket fixes, then post-quantum key-exchange reprioritization),
+  `http` 1.5.0 → 1.6.0 (header validation and URI parsing fixes), and
+  build-only `cc` 1.13.0 with `find-msvc-tools` 0.1.17 (Windows/MSVC and
+  CUDA fixes). `cargo audit` and `osv-scanner` are clean before and after;
+  no manifest requirement changes.
 - Refresh the lockfile's `pin-project-lite` from yanked 0.2.18 to 0.2.19 so
   `cargo audit --deny warnings` passes again. It is a transitive dependency
   of the async stack; no manifest requirement changes.
