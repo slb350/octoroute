@@ -154,7 +154,9 @@ squeeze = [
 Setting `profile = "open_router_auto"` enforces the server-owned `auto-router`
 plugin policy with optional `cost_tier` (`low` | `medium` | `high` | `max`,
 defaulting to `"low"`; OpenRouter's Auto Router guide documents `low`,
-`medium`, and `high` and says it still accepts `max` but routes it as `high`);
+`medium`, and `high` and says it still accepts `max` but routes it as `high`,
+although its API reference still lists `max` as the `[80, 100]` cost band, so
+do not rely on `max` buying more than `high`);
 setting `cost_tier` on any other profile or provider
 kind fails validation. Setting `profile = "opencode_go"` on an HTTP provider
 requires a validated per-conversation session ID (`X-Octoroute-Session` or
