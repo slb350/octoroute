@@ -269,6 +269,10 @@ pub struct ProviderConfig {
 }
 
 /// Cost tier hint for an `open_router_auto` provider.
+///
+/// OpenRouter's Auto Router guide documents `low`, `medium`, and `high` and
+/// says `max` is still accepted but routes as `high`; its API reference still
+/// lists `max` as the `[80, 100]` cost-percentile band.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OpenRouterCostTier {
