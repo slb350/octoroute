@@ -159,6 +159,25 @@ mod tests {
     use std::io;
 
     #[test]
+    fn process_environment_returns_the_process_value_or_none() {
+        // `PATH` is set and non-empty in every environment that can run the
+        // test binary, so no test needs `set_var`.
+        let expected = std::env::var("PATH").expect("PATH is set for the test process");
+        assert!(!expected.is_empty());
+
+        let value = ProcessEnvironment
+            .get("PATH")
+            .expect("a set process variable resolves");
+        assert_eq!(value.expose_secret(), expected);
+
+        assert!(
+            ProcessEnvironment
+                .get("OCTOROUTE_TEST_SURELY_UNSET_VARIABLE")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn an_error_while_reading_entries_is_invalid_even_if_it_is_not_line_parse() {
         let error = load_error(
             Path::new("secrets.env"),
