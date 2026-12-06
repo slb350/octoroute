@@ -620,6 +620,9 @@ Maintenance decisions that still hold:
   otherwise resolve a vulnerable transitive version.
 - Runtime security fixes warrant a patch release; docs/test/CI/dev-only changes
   do not.
+- Linked runtime dependency correctness fixes (such as HTTP parsing and header
+  validation) also warrant a patch release even when security audits are clean.
+  Describe the actual fixes without claiming an unreported security advisory.
 - GitHub Actions use immutable commit pins with human-readable release comments,
   read-only default permissions, and pinned installer versions.
 
@@ -650,6 +653,13 @@ Steve's standing approval covers these actions on each scheduled run.
   routing canaries after restart. Restore and verify the previous version if
   these checks regress. Until a target is confirmed, report deployment as
   blocked. See [deployment and canary procedure](docs/deployment.md).
+
+The accepted existing gateway is homelab-1 (`192.168.68.73`),
+`octoroute.service`, `/opt/octoroute/bin/octoroute`, listening on
+`127.0.0.1:8081`. The homelab repository's
+`hosts/homelab-1/octoroute/README.md` owns its installation, policy and rollback
+record. Verify that record and the live instance before each upgrade, preserve
+its private dotenv and configuration, and use the release-matched v4 canary.
 
 Jobsy continues its dependency-security, weekly improvement, daily PR review,
 and weekly release schedules. The Codex job reuses existing Jobsy PRs, release
