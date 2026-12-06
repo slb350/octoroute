@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Refresh the lockfile's `pin-project-lite` from yanked 0.2.18 to 0.2.19 so
+  `cargo audit --deny warnings` passes again. It is a transitive dependency
+  of the async stack; no manifest requirement changes.
+
+### Documentation
+
+- **OpenRouter `cost_tier = "max"`:** documented that OpenRouter's Auto Router
+  guide now lists only `low`, `medium`, and `high` and routes `max` as `high`,
+  while its API reference still lists `max` as the `[80, 100]` cost band, and
+  corrected a code comment that presented the band as the whole story.
+  Configuration and wire behavior are unchanged.
+
+### Tests
+
+- Pin `ProcessEnvironment::get` to the real process value and to `None` for an
+  unset variable, catching the two survivors of the 2026-12-05 mutation sweep.
+
 ## [4.2.0] - 2026-12-01
 
 ### Added
