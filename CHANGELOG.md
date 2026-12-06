@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Tests
+
+- Pin `ProcessEnvironment::get` to the real process value and to `None` for an
+  unset variable, catching the two survivors of the 2026-12-05 mutation sweep.
+
 ## [4.2.0] - 2026-12-01
 
 ### Added
