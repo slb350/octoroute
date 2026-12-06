@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.2.1] - 2026-12-06
+
 ### Changed
 
 - Refresh the lockfile with 16 MSRV-compatible updates, led by `rustls`
@@ -1048,7 +1050,9 @@ gaps, and 45 smaller findings. The suite grew from 126 tests to 212.
 
 ---
 
-[Unreleased]: https://github.com/slb350/octoroute/compare/v4.1.0...HEAD
+[Unreleased]: https://github.com/slb350/octoroute/compare/v4.2.1...HEAD
+[4.2.1]: https://github.com/slb350/octoroute/compare/v4.2.0...v4.2.1
+[4.2.0]: https://github.com/slb350/octoroute/compare/v4.1.0...v4.2.0
 [4.1.0]: https://github.com/slb350/octoroute/compare/v4.0.0...v4.1.0
 [4.0.0]: https://github.com/slb350/octoroute/compare/v3.1.1...v4.0.0
 [3.1.1]: https://github.com/slb350/octoroute/compare/v3.1.0...v3.1.1
