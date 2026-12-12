@@ -135,7 +135,11 @@ Unit and integration coverage should preserve these invariants:
   `strict: false`), finish reasons, usage, errors, and fragmented SSE translate
   into OpenAI-compatible shapes;
 - `open_router_auto` enforces `cost_tier` (`low` | `medium` | `high` | `max`)
-  exclusively on `profile = "open_router_auto"`;
+  exclusively on `profile = "open_router_auto"`, writes the server policy
+  under the plugin id the configured model reads (`auto-beta-router` for
+  `openrouter/auto-beta`, `auto-router` otherwise), strips client steering
+  fields from that entry, and removes a client `cost_tier` from
+  `jev-router`/`decisions-router` entries that would override it;
 - generated `config.toml` round-trips through `FabricConfig` and live reload
   keeps the previous state on invalid configs while preserving monotonic
   Prometheus metrics, warm `loaded_model` on `resource_groups`, and live local

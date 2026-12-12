@@ -66,10 +66,14 @@ credentials, queries, or fragments, send `User-Agent: octoroute/<version>`, and
 refuse upstream redirects so custom headers (`x-api-key`) can never cross
 origins.
 
-`profile = "open_router_auto"` enforces the server-owned `auto-router` plugin
-(`cost_tier = "low"`) and strips client-controlled steering fields
-(`allowed_models`, `excluded_models`, `cost_quality_tradeoff`, `enabled`,
-`pin_model`).
+`profile = "open_router_auto"` enforces the server-owned Auto Router plugin
+policy: it writes the entry under the plugin id the configured `model` reads
+(`auto-beta-router` for `openrouter/auto-beta`, `auto-router` otherwise,
+matching OpenRouter's per-slug plugin ids), strips client-controlled steering
+fields (`allowed_models`, `excluded_models`, `cost_quality_tradeoff`, `enabled`,
+`pin_model`), and removes a client `cost_tier` from `jev-router`/
+`decisions-router` entries, which OpenRouter documents as overriding the
+shared routing policy, so a caller cannot spend above the server's `cost_tier`.
 
 `profile = "opencode_go"` requires a validated per-conversation session ID
 (from `X-Octoroute-Session`, or fallback `x-opencode-session` when

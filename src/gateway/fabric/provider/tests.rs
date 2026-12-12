@@ -256,11 +256,12 @@ mod openrouter_cost_tier {
     use reqwest::Url;
     use serde_json::{Value, json};
 
-    fn openrouter_provider(cost_tier: Option<OpenRouterCostTier>) -> ProviderConfig {
+    fn openrouter_provider(cost_tier: Option<OpenRouterCostTier>, model: &str) -> ProviderConfig {
         let mut config =
             crate::gateway::fabric::test_support::example_config().providers["openrouter"].clone();
         config.profile = ProviderProfile::OpenRouterAuto;
         config.cost_tier = cost_tier;
+        config.model = model.to_string();
         config.runtime = ProviderRuntimeConfig::Http {
             endpoint: Url::parse("https://openrouter.ai/api/v1").expect("valid URL"),
             protocol: ProviderProtocol::OpenAi,
@@ -277,6 +278,12 @@ mod openrouter_cost_tier {
         .expect("chat request")
     }
 
+    fn built_plugins(provider: &ProviderConfig, req: &GatewayRequest) -> Vec<Value> {
+        let bytes = build_open_ai_body(provider, req).expect("openrouter body");
+        let built: Value = serde_json::from_slice(&bytes).expect("openrouter JSON");
+        built["plugins"].as_array().expect("plugins array").clone()
+    }
+
     #[test]
     fn openrouter_auto_defaults_cost_tier_to_low_and_honors_configured_tier() {
         let req = chat_request(json!({
@@ -291,15 +298,117 @@ mod openrouter_cost_tier {
             (Some(OpenRouterCostTier::High), "high"),
             (Some(OpenRouterCostTier::Max), "max"),
         ] {
-            let provider = openrouter_provider(configured);
-            let bytes = build_open_ai_body(&provider, &req).expect("openrouter body");
-            let built: Value = serde_json::from_slice(&bytes).expect("openrouter JSON");
+            let provider = openrouter_provider(configured, "openrouter/auto");
             assert_eq!(
-                built["plugins"],
-                json!([{"id": "auto-router", "cost_tier": expected}]),
+                built_plugins(&provider, &req),
+                vec![json!({"id": "auto-router", "cost_tier": expected})],
                 "configured={configured:?}"
             );
         }
+    }
+
+    /// Each Auto Router slug reads per-request settings only from its own
+    /// plugin id: `openrouter/auto-beta` answers to `auto-beta-router`, while
+    /// `openrouter/auto` and `openrouter/auto-code` answer to `auto-router`
+    /// (Auto Router guide, 2026-12-12; `AutoBetaRouterPlugin`/`AutoRouterPlugin`
+    /// in the OpenAPI spec pin the ids). Writing the server policy under an id
+    /// the configured model ignores leaves the request on the router's default,
+    /// more expensive policy with no error anywhere.
+    #[test]
+    fn openrouter_auto_writes_the_policy_under_the_plugin_id_the_model_reads() {
+        let plain = chat_request(json!({
+            "model": "auto-route",
+            "messages": [{"role": "user", "content": "hi"}]
+        }));
+        for (model, plugin_id) in [
+            ("openrouter/auto", "auto-router"),
+            ("openrouter/auto-code", "auto-router"),
+            ("openrouter/auto-beta", "auto-beta-router"),
+        ] {
+            let provider = openrouter_provider(Some(OpenRouterCostTier::Low), model);
+            assert_eq!(
+                built_plugins(&provider, &plain),
+                vec![json!({"id": plugin_id, "cost_tier": "low"})],
+                "model={model}"
+            );
+        }
+    }
+
+    /// A client entry under the slug's own plugin id steers that slug, so the
+    /// profile owns it exactly as it owns the `auto-router` entry: the server
+    /// cost tier overwrites the client value and the steering fields drop.
+    #[test]
+    fn openrouter_auto_overwrites_client_steering_on_the_beta_plugin_entry() {
+        let req = chat_request(json!({
+            "model": "auto-route",
+            "messages": [{"role": "user", "content": "hi"}],
+            "plugins": [{
+                "id": "auto-beta-router",
+                "cost_tier": "high",
+                "allowed_models": ["foo"],
+                "excluded_models": ["bar"],
+                "cost_quality_tradeoff": 3,
+                "enabled": false
+            }]
+        }));
+        let provider = openrouter_provider(Some(OpenRouterCostTier::Low), "openrouter/auto-beta");
+        assert_eq!(
+            built_plugins(&provider, &req),
+            vec![json!({"id": "auto-beta-router", "cost_tier": "low"})]
+        );
+    }
+
+    /// Entries under the plugin id of another slug are documented to be
+    /// "accepted but silently ignored", so they are preserved like any other
+    /// unknown plugin field - including duplicates, which cannot make the
+    /// server policy ambiguous the way duplicates of the owned id can.
+    #[test]
+    fn openrouter_auto_preserves_inert_entries_of_the_other_slug_for_the_beta_model() {
+        let req = chat_request(json!({
+            "model": "auto-route",
+            "messages": [{"role": "user", "content": "hi"}],
+            "plugins": [
+                {"id": "auto-router", "cost_tier": "high"},
+                {"id": "auto-router", "cost_tier": "max", "allowed_models": ["foo"]}
+            ]
+        }));
+        let provider = openrouter_provider(Some(OpenRouterCostTier::Low), "openrouter/auto-beta");
+        assert_eq!(
+            built_plugins(&provider, &req),
+            vec![
+                json!({"id": "auto-router", "cost_tier": "high"}),
+                json!({"id": "auto-router", "cost_tier": "max", "allowed_models": ["foo"]}),
+                json!({"id": "auto-beta-router", "cost_tier": "low"})
+            ]
+        );
+    }
+
+    /// `jev-router` (alias `decisions-router`) is the engine behind the Auto
+    /// Router, and its request-level `cost_tier` is documented to take
+    /// precedence over the `auto-router` entry's (Auto Code guide) and to
+    /// "replace the shared routing policy with that tier" (`JevRouterPlugin`
+    /// in the OpenAPI spec). Forwarding it would let a client override the
+    /// server-owned policy, so the cost tier is removed while the plugin's
+    /// other fields stay preserved like every other unknown plugin field.
+    #[test]
+    fn openrouter_auto_removes_the_documented_jev_router_cost_tier_override() {
+        let req = chat_request(json!({
+            "model": "auto-route",
+            "messages": [{"role": "user", "content": "hi"}],
+            "plugins": [
+                {"id": "jev-router", "cost_tier": "high", "models": ["foo"]},
+                {"id": "decisions-router", "cost_tier": "low"}
+            ]
+        }));
+        let provider = openrouter_provider(Some(OpenRouterCostTier::Low), "openrouter/auto");
+        assert_eq!(
+            built_plugins(&provider, &req),
+            vec![
+                json!({"id": "jev-router", "models": ["foo"]}),
+                json!({"id": "decisions-router"}),
+                json!({"id": "auto-router", "cost_tier": "low"})
+            ]
+        );
     }
 }
 

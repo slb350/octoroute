@@ -7,6 +7,33 @@ use serde_json::{Map, Number, Value};
 use thiserror::Error;
 
 const OPENROUTER_AUTO_PLUGIN: &str = "auto-router";
+/// The Auto Router slug that reads per-request settings from another plugin id.
+///
+/// OpenRouter's Auto Router family is `openrouter/auto`,
+/// `openrouter/auto-code`, and `openrouter/auto-beta`, and each slug reads
+/// per-request settings only from its own plugin id: settings under the
+/// other slug's id are "accepted but silently ignored" (Auto Router guide,
+/// 2026-12-12). `openrouter/auto` and `openrouter/auto-code` answer to
+/// `auto-router` while the beta channel answers to `auto-beta-router`
+/// (`AutoRouterPlugin` and `AutoBetaRouterPlugin` in the OpenAPI spec pin
+/// both ids). The profile must therefore write its server-owned entry under
+/// the id the configured model actually reads: writing `auto-router` under
+/// the beta slug silently leaves the request on the default, more expensive
+/// routing policy with no error anywhere.
+const OPENROUTER_AUTO_BETA_MODEL: &str = "openrouter/auto-beta";
+const OPENROUTER_AUTO_BETA_PLUGIN: &str = "auto-beta-router";
+/// OpenRouter's decisions router ids, the engine behind the Auto Router.
+///
+/// `decisions-router` is a documented alias of `jev-router`, and a
+/// request-level `cost_tier` on this entry is documented to take precedence
+/// over the `auto-router` entry's cost tier (Auto Code guide, 2026-12-12) and
+/// to "replace the shared routing policy with that tier" (`JevRouterPlugin`
+/// in the OpenAPI spec). Forwarding it would hand a client an override of the
+/// server-owned policy, so the profile removes that one field while the
+/// plugin's other fields stay preserved like every other unknown plugin
+/// field.
+const OPENROUTER_DECISIONS_ROUTER_PLUGINS: [&str; 2] = ["jev-router", "decisions-router"];
+const OPENROUTER_COST_TIER_FIELD: &str = "cost_tier";
 /// The cost band Octoroute's Auto policy asks for, on the current parameter.
 ///
 /// OpenRouter's API reference deprecates `cost_quality_tradeoff`, a 0-10
@@ -25,7 +52,8 @@ const OPENROUTER_COST_TIER: &str = "low";
 /// deprecated cost knob, `enabled: false` switches the plugin off, and
 /// `pin_model` reuses the model named by client-supplied conversation history.
 /// The client `cost_tier` is overwritten with the server value. Any other
-/// plugin field is preserved like every other unknown request field.
+/// plugin field is preserved like every other unknown request field, except
+/// the documented decisions-router cost tier that overrides the policy.
 const OPENROUTER_CLIENT_STEERING_FIELDS: [&str; 5] = [
     "allowed_models",
     "excluded_models",
@@ -43,6 +71,7 @@ pub(super) fn build_open_ai_body(
         Some(openrouter_auto_plugins(
             object.get("plugins"),
             config.cost_tier,
+            &config.model,
         )?)
     } else {
         None
@@ -115,7 +144,9 @@ fn push_temperature_default(
 fn openrouter_auto_plugins(
     existing: Option<&Value>,
     cost_tier: Option<OpenRouterCostTier>,
+    model: &str,
 ) -> Result<Value, ProviderRequestError> {
+    let plugin_id = openrouter_auto_plugin_id(model);
     let mut plugins = match existing {
         None | Some(Value::Null) => Vec::with_capacity(1),
         Some(Value::Array(plugins)) => plugins.clone(),
@@ -128,7 +159,7 @@ fn openrouter_auto_plugins(
                 .as_object()
                 .and_then(|plugin| plugin.get("id"))
                 .and_then(Value::as_str)
-                .filter(|id| *id == OPENROUTER_AUTO_PLUGIN)
+                .filter(|id| *id == plugin_id)
                 .map(|_| index)
         });
         let first = matching.next();
@@ -149,12 +180,9 @@ fn openrouter_auto_plugins(
             .and_then(Value::as_object_mut)
             .expect("the appended OpenRouter profile is an object")
     };
+    plugin.insert("id".to_string(), Value::String(plugin_id.to_string()));
     plugin.insert(
-        "id".to_string(),
-        Value::String(OPENROUTER_AUTO_PLUGIN.to_string()),
-    );
-    plugin.insert(
-        "cost_tier".to_string(),
+        OPENROUTER_COST_TIER_FIELD.to_string(),
         Value::String(
             cost_tier
                 .map_or(OPENROUTER_COST_TIER, OpenRouterCostTier::as_str)
@@ -164,7 +192,30 @@ fn openrouter_auto_plugins(
     for field in OPENROUTER_CLIENT_STEERING_FIELDS {
         plugin.remove(field);
     }
+    // A decisions-router cost tier is a documented override of the policy the
+    // entry above just enforced, so it cannot survive this profile either.
+    for router in plugins.iter_mut().filter_map(Value::as_object_mut) {
+        if router
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| OPENROUTER_DECISIONS_ROUTER_PLUGINS.contains(&id))
+        {
+            router.remove(OPENROUTER_COST_TIER_FIELD);
+        }
+    }
     Ok(Value::Array(plugins))
+}
+
+/// The plugin id the configured OpenRouter model reads Auto settings from.
+///
+/// Only the beta slug deviates; every other model, including the whole
+/// `openrouter/auto` and `openrouter/auto-code` pair, reads `auto-router`.
+fn openrouter_auto_plugin_id(model: &str) -> &'static str {
+    if model == OPENROUTER_AUTO_BETA_MODEL {
+        OPENROUTER_AUTO_BETA_PLUGIN
+    } else {
+        OPENROUTER_AUTO_PLUGIN
+    }
 }
 
 fn present(body: &Map<String, Value>, field: &str) -> bool {
