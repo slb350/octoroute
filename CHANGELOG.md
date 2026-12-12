@@ -9,6 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **OpenRouter Auto profile keeps the server-owned policy effective on the
+  current router family:** OpenRouter's Auto Router family now includes
+  `openrouter/auto-beta`, which reads per-request settings only from the
+  `auto-beta-router` plugin id and silently ignores `auto-router` entries
+  (Auto Router guide, 2026-12-12; `AutoRouterPlugin`/`AutoBetaRouterPlugin` in
+  the OpenAPI spec pin both ids). The profile now writes its server-owned
+  entry under the plugin id the configured `model` reads, so
+  `model = "openrouter/auto-beta"` enforces `cost_tier` instead of silently
+  routing on the default, more expensive policy. Duplicate entries of the
+  owned id still fail closed; inert entries under the other slug's id stay
+  preserved like every other unknown plugin field. A client `cost_tier` on a
+  `jev-router`/`decisions-router` entry is now removed as well: OpenRouter
+  documents it as taking precedence over the `auto-router` entry's cost tier
+  and replacing the shared routing policy with that tier, so forwarding it
+  let a caller override the server-owned tier.
+
 ## [4.2.1] - 2026-12-06
 
 ### Changed

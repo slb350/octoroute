@@ -141,7 +141,11 @@ state of the last step tried.
   and unknown request fields. Replace the client route name with the destination
   model, enforce the server-owned policy (with optional `cost_tier`: `low` |
   `medium` | `high` | `max`, defaulting to `low`) whenever the OpenRouter Auto
-  profile is configured, and send `User-Agent: octoroute/<version>` on pooled
+  profile is configured - written under the plugin id the configured model
+  reads (`auto-beta-router` for `openrouter/auto-beta`, `auto-router`
+  otherwise) and with a client `cost_tier` removed from `jev-router`/
+  `decisions-router` entries that OpenRouter documents as overriding the
+  routing policy - and send `User-Agent: octoroute/<version>` on pooled
   cloud HTTP requests.
 - On `POST /v1/messages`, validate and deduplicate `anthropic-beta` (up to 16
   comma-separated bounded ASCII identifiers) and forward it upstream;

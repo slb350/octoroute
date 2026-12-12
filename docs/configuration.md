@@ -151,13 +151,24 @@ squeeze = [
 ]
 ```
 
-Setting `profile = "open_router_auto"` enforces the server-owned `auto-router`
+Setting `profile = "open_router_auto"` enforces the server-owned Auto Router
 plugin policy with optional `cost_tier` (`low` | `medium` | `high` | `max`,
 defaulting to `"low"`; OpenRouter's Auto Router guide documents `low`,
 `medium`, and `high` and says it still accepts `max` but routes it as `high`,
 although its API reference still lists `max` as the `[80, 100]` cost band, so
-do not rely on `max` buying more than `high`);
-setting `cost_tier` on any other profile or provider
+do not rely on `max` buying more than `high`). The policy is written under the
+plugin id the configured `model` reads: `openrouter/auto-beta` answers only to
+`auto-beta-router`, while `openrouter/auto` and `openrouter/auto-code` (and
+any other model) answer to `auto-router` - OpenRouter documents that settings
+under another slug's plugin id are accepted but silently ignored, so writing
+`auto-router` for the beta slug would silently leave the request on the
+default, more expensive policy. Client-controlled steering fields
+(`allowed_models`, `excluded_models`, `cost_quality_tradeoff`, `enabled`,
+`pin_model`) are stripped from that entry, and a client `cost_tier` on a
+`jev-router`/`decisions-router` entry is removed as well, because OpenRouter
+documents it as taking precedence over the `auto-router` entry's cost tier and
+replacing the shared routing policy with that tier. Other client plugin
+fields are preserved. Setting `cost_tier` on any other profile or provider
 kind fails validation. Setting `profile = "opencode_go"` on an HTTP provider
 requires a validated per-conversation session ID (`X-Octoroute-Session` or
 fallback `x-opencode-session`) before taking a permit or resolving credentials,
