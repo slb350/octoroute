@@ -28,12 +28,24 @@ const OPENROUTER_AUTO_BETA_PLUGIN: &str = "auto-beta-router";
 /// request-level `cost_tier` on this entry is documented to take precedence
 /// over the `auto-router` entry's cost tier (Auto Code guide, 2026-12-12) and
 /// to "replace the shared routing policy with that tier" (`JevRouterPlugin`
-/// in the OpenAPI spec). Forwarding it would hand a client an override of the
-/// server-owned policy, so the profile removes that one field while the
-/// plugin's other fields stay preserved like every other unknown plugin
-/// field.
+/// in the OpenAPI spec).
 const OPENROUTER_DECISIONS_ROUTER_PLUGINS: [&str; 2] = ["jev-router", "decisions-router"];
 const OPENROUTER_COST_TIER_FIELD: &str = "cost_tier";
+/// Client-controlled decisions-router fields that override the Auto policy.
+///
+/// Besides `cost_tier`, the plugin's `models` list, its `allowed_models`
+/// alias ("matching the auto-router field name", `JevRouterPlugin` in the
+/// OpenAPI spec), and `excluded_models` narrow the router's candidates
+/// exactly as the steering fields stripped from the Auto entry do (Jev Router
+/// guide, 2026-12-13). Forwarding any of them would hand a client the same
+/// override through the alias, so the profile removes them while the plugin's
+/// other fields stay preserved like every other unknown plugin field.
+const OPENROUTER_DECISIONS_ROUTER_STEERING_FIELDS: [&str; 4] = [
+    OPENROUTER_COST_TIER_FIELD,
+    "models",
+    "allowed_models",
+    "excluded_models",
+];
 /// The cost band Octoroute's Auto policy asks for, on the current parameter.
 ///
 /// OpenRouter's API reference deprecates `cost_quality_tradeoff`, a 0-10
@@ -53,7 +65,7 @@ const OPENROUTER_COST_TIER: &str = "low";
 /// `pin_model` reuses the model named by client-supplied conversation history.
 /// The client `cost_tier` is overwritten with the server value. Any other
 /// plugin field is preserved like every other unknown request field, except
-/// the documented decisions-router cost tier that overrides the policy.
+/// the documented decisions-router fields that override the policy.
 const OPENROUTER_CLIENT_STEERING_FIELDS: [&str; 5] = [
     "allowed_models",
     "excluded_models",
@@ -192,15 +204,17 @@ fn openrouter_auto_plugins(
     for field in OPENROUTER_CLIENT_STEERING_FIELDS {
         plugin.remove(field);
     }
-    // A decisions-router cost tier is a documented override of the policy the
-    // entry above just enforced, so it cannot survive this profile either.
+    // Decisions-router cost and model lists are documented overrides of the
+    // policy the entry above just enforced, so they cannot survive either.
     for router in plugins.iter_mut().filter_map(Value::as_object_mut) {
         if router
             .get("id")
             .and_then(Value::as_str)
             .is_some_and(|id| OPENROUTER_DECISIONS_ROUTER_PLUGINS.contains(&id))
         {
-            router.remove(OPENROUTER_COST_TIER_FIELD);
+            for field in OPENROUTER_DECISIONS_ROUTER_STEERING_FIELDS {
+                router.remove(field);
+            }
         }
     }
     Ok(Value::Array(plugins))

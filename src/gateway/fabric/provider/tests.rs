@@ -387,24 +387,35 @@ mod openrouter_cost_tier {
     /// Router, and its request-level `cost_tier` is documented to take
     /// precedence over the `auto-router` entry's (Auto Code guide) and to
     /// "replace the shared routing policy with that tier" (`JevRouterPlugin`
-    /// in the OpenAPI spec). Forwarding it would let a client override the
-    /// server-owned policy, so the cost tier is removed while the plugin's
-    /// other fields stay preserved like every other unknown plugin field.
+    /// in the OpenAPI spec). Its `models` list, the `allowed_models` alias
+    /// "matching the auto-router field name", and `excluded_models` narrow the
+    /// router's candidates exactly as the steering fields stripped from the
+    /// `auto-router` entry do (Jev Router guide, 2026-12-13). Forwarding any of
+    /// them would let a client override the server-owned policy through the
+    /// alias, so they are removed while the plugin's other fields stay
+    /// preserved like every other unknown plugin field.
     #[test]
-    fn openrouter_auto_removes_the_documented_jev_router_cost_tier_override() {
+    fn openrouter_auto_removes_the_documented_jev_router_policy_overrides() {
         let req = chat_request(json!({
             "model": "auto-route",
             "messages": [{"role": "user", "content": "hi"}],
             "plugins": [
-                {"id": "jev-router", "cost_tier": "high", "models": ["foo"]},
-                {"id": "decisions-router", "cost_tier": "low"}
+                {
+                    "id": "jev-router",
+                    "cost_tier": "high",
+                    "models": ["foo"],
+                    "allowed_models": ["bar"],
+                    "excluded_models": ["baz"],
+                    "unknown": 1
+                },
+                {"id": "decisions-router", "cost_tier": "low", "models": ["foo"]}
             ]
         }));
         let provider = openrouter_provider(Some(OpenRouterCostTier::Low), "openrouter/auto");
         assert_eq!(
             built_plugins(&provider, &req),
             vec![
-                json!({"id": "jev-router", "models": ["foo"]}),
+                json!({"id": "jev-router", "unknown": 1}),
                 json!({"id": "decisions-router"}),
                 json!({"id": "auto-router", "cost_tier": "low"})
             ]

@@ -71,9 +71,11 @@ policy: it writes the entry under the plugin id the configured `model` reads
 (`auto-beta-router` for `openrouter/auto-beta`, `auto-router` otherwise,
 matching OpenRouter's per-slug plugin ids), strips client-controlled steering
 fields (`allowed_models`, `excluded_models`, `cost_quality_tradeoff`, `enabled`,
-`pin_model`), and removes a client `cost_tier` from `jev-router`/
-`decisions-router` entries, which OpenRouter documents as overriding the
-shared routing policy, so a caller cannot spend above the server's `cost_tier`.
+`pin_model`), and removes a client `cost_tier`, `models`, `allowed_models`, and
+`excluded_models` from `jev-router`/`decisions-router` entries, which
+OpenRouter documents as overriding the shared routing policy, so a caller
+cannot spend above the server's `cost_tier` or steer the router's candidates
+through the alias.
 
 `profile = "opencode_go"` requires a validated per-conversation session ID
 (from `X-Octoroute-Session`, or fallback `x-opencode-session` when
