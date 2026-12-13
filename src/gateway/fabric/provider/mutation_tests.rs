@@ -153,22 +153,32 @@ fn openrouter_auto_policy_installs_the_current_parameter_when_no_plugin_was_sent
 }
 
 #[test]
-fn duplicate_auto_router_plugins_still_fail_closed() {
-    let provider = config().providers["openrouter"].clone();
+fn duplicate_owned_router_plugins_still_fail_closed() {
+    // Each slug's own plugin id is the one the profile writes its policy
+    // under, so duplicates of that id make the policy ambiguous no matter
+    // which Auto Router slug is configured; entries under another slug's id
+    // are inert upstream and stay preserved (see tests::openrouter_cost_tier).
+    for (model, owned_id) in [
+        ("openrouter/auto", "auto-router"),
+        ("openrouter/auto-beta", "auto-beta-router"),
+    ] {
+        let mut provider = config().providers["openrouter"].clone();
+        provider.model = model.to_string();
 
-    let result = build_open_ai_body(
-        &provider,
-        &request(json!({
-            "model": "cloud-sota",
-            "messages": [{"role": "user", "content": "ambiguous policy"}],
-            "plugins": [{"id": "auto-router"}, {"id": "auto-router"}]
-        })),
-    );
+        let result = build_open_ai_body(
+            &provider,
+            &request(json!({
+                "model": "cloud-sota",
+                "messages": [{"role": "user", "content": "ambiguous policy"}],
+                "plugins": [{"id": owned_id}, {"id": owned_id}]
+            })),
+        );
 
-    assert!(matches!(
-        result,
-        Err(ProviderRequestError::InvalidOpenRouterPlugins)
-    ));
+        assert!(
+            matches!(result, Err(ProviderRequestError::InvalidOpenRouterPlugins)),
+            "duplicate `{owned_id}` under `{model}` must fail closed"
+        );
+    }
 }
 
 fn registry(config: &FabricConfig) -> ProviderRegistry {
