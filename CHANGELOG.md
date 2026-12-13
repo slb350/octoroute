@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Update serde_json to 1.0.157 and require that patched floor for downstream
+  resolution (RUSTSEC-2026-0649, -0650 and -0659); replace yanked serde 1.0.229
+  with 1.0.230.
+
+### Fixed
+
+- Fetch full history for diff-scoped mutation CI; numeric zero previously
+  selected a shallow checkout and made the base commit unavailable.
+
+### Changed
+
+- Refresh immutable Rust toolchain and installer action pins.
+
 ## [4.2.1] - 2026-12-06
 
 ### Changed
