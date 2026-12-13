@@ -623,6 +623,8 @@ Maintenance decisions that still hold:
 - Linked runtime dependency correctness fixes (such as HTTP parsing and header
   validation) also warrant a patch release even when security audits are clean.
   Describe the actual fixes without claiming an unreported security advisory.
+- Mutation checkout depth expressions must return string literals (`'0'` /
+  `'1'`): numeric zero is falsy in GitHub expressions and loses the diff base.
 - GitHub Actions use immutable commit pins with human-readable release comments,
   read-only default permissions, and pinned installer versions.
 
