@@ -112,6 +112,82 @@ fn malformed_controls_fail_closed() {
     }
 }
 
+/// The documented `none` effort level turns reasoning off. OpenAI's
+/// `ReasoningEffort` enum and OpenRouter's reasoning guide both list `none`
+/// (alongside `minimal` and `max`, which have no verified Anthropic
+/// thinking-budget mapping and stay incompatible), and OpenRouter documents
+/// it as "Disables reasoning entirely": exactly the request
+/// `reasoning.enabled: false` makes. Anthropic thinking is opt-in, so the
+/// translated request simply carries no thinking control, and the explicit
+/// control must beat a provider's configured default the same way
+/// `enabled: false` does instead of failing the step closed and spilling it
+/// to the next route tier.
+#[test]
+fn an_explicit_none_effort_disables_thinking() {
+    for body in [
+        translate(chat(
+            json!({"max_tokens": 100_000, "reasoning_effort": "none"}),
+        )),
+        translate(chat(
+            json!({"max_tokens": 100_000, "reasoning": {"effort": "none"}}),
+        )),
+        // The specific `effort` control wins over `enabled: true`, exactly as
+        // an effort level does today.
+        translate(chat(json!({
+            "max_tokens": 100_000,
+            "reasoning": {"effort": "none", "enabled": true}
+        }))),
+        // Two controls that both ask for reasoning off agree rather than
+        // contradict; only an effort level or a budget conflicts with `false`.
+        translate(chat(json!({
+            "max_tokens": 100_000,
+            "reasoning": {"effort": "none", "enabled": false}
+        }))),
+    ] {
+        assert!(
+            body.get("thinking").is_none(),
+            "an explicit `none` effort must disable thinking: {body}"
+        );
+    }
+}
+
+/// A `none` effort is a thinking-off request, so sampling controls survive the
+/// translation. A mutant that maps `none` onto a thinking budget instead fails
+/// closed on `temperature` like every thinking request does.
+#[test]
+fn a_none_effort_keeps_sampling_controls() {
+    let body = translate(chat(json!({
+        "max_tokens": 100_000,
+        "reasoning_effort": "none",
+        "temperature": 0.7,
+        "top_p": 0.9
+    })));
+    assert!(body.get("thinking").is_none());
+    assert_eq!(body["temperature"], 0.7);
+    assert_eq!(body["top_p"], 0.9);
+}
+
+/// The explicit `none` effort beats a provider-configured reasoning default;
+/// without that, the default would silently enable thinking the caller turned
+/// off.
+#[test]
+fn an_explicit_none_effort_beats_the_provider_default() {
+    let provider = provider_with(Some(ReasoningEffort::High));
+    let disabled = build_request(
+        &provider,
+        &request(chat(json!({
+            "max_tokens": 100_000,
+            "reasoning_effort": "none"
+        }))),
+    )
+    .expect("Anthropic request");
+    let disabled: Value = serde_json::from_slice(&disabled.body).expect("translated JSON");
+    assert!(
+        disabled.get("thinking").is_none(),
+        "an explicit `none` effort must beat the provider default"
+    );
+}
+
 /// `reasoning: {"enabled": true}` is documented as reasoning at medium effort.
 /// Reading only `reasoning.effort` produces a non-thinking request and discards
 /// the caller's reasoning control.
@@ -212,6 +288,7 @@ fn contradictory_or_unmappable_reasoning_controls_fail_closed() {
         json!({"effort": "high", "exclude": true}),
         // Documented as one or the other, never both.
         json!({"effort": "high", "max_tokens": 2_000}),
+        json!({"effort": "none", "max_tokens": 2_000}),
         json!({"enabled": false, "effort": "high"}),
         json!({"effort": "minimal"}),
         json!({"enabled": "yes"}),

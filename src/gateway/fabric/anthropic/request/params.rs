@@ -44,13 +44,11 @@ pub(super) fn requested_thinking(
         .get("reasoning_effort")
         .filter(|value| !value.is_null())
     {
-        Some(Value::String(value)) => Some(
-            parse_effort(value).ok_or(AnthropicAdapterError::Incompatible("reasoning effort"))?,
-        ),
+        Some(Value::String(value)) => Some(parse_effort_control(value)?),
         Some(_) => return Err(AnthropicAdapterError::Incompatible("reasoning effort")),
         None => None,
     };
-    Ok(direct.map(RequestedThinking::Effort).or(nested))
+    Ok(direct.or(nested))
 }
 
 /// Every key OpenRouter documents on the `reasoning` object.
@@ -82,9 +80,7 @@ fn nested_reasoning(
         Some(_) => return Err(AnthropicAdapterError::Incompatible("reasoning exclude")),
     }
     let effort = match reasoning.get("effort").filter(|value| !value.is_null()) {
-        Some(Value::String(value)) => Some(
-            parse_effort(value).ok_or(AnthropicAdapterError::Incompatible("reasoning effort"))?,
-        ),
+        Some(Value::String(value)) => Some(parse_effort_control(value)?),
         Some(_) => return Err(AnthropicAdapterError::Incompatible("reasoning effort")),
         None => None,
     };
@@ -107,17 +103,36 @@ fn nested_reasoning(
         return Err(AnthropicAdapterError::Incompatible("reasoning"));
     }
     if enabled == Some(false) {
-        if effort.is_some() || budget.is_some() {
+        if budget.is_some()
+            || effort.is_some_and(|effort| !matches!(effort, RequestedThinking::Disabled))
+        {
             return Err(AnthropicAdapterError::Incompatible("reasoning"));
         }
         return Ok(Some(RequestedThinking::Disabled));
     }
     Ok(match (effort, budget) {
-        (Some(effort), _) => Some(RequestedThinking::Effort(effort)),
+        (Some(effort), _) => Some(effort),
         (_, Some(budget)) => Some(RequestedThinking::Budget(budget)),
         // `enabled: true` alone is documented as medium effort.
         (None, None) => enabled.map(|_| RequestedThinking::Effort(ReasoningEffort::Medium)),
     })
+}
+
+/// Parse one `reasoning_effort` or `reasoning.effort` value into a control.
+///
+/// OpenAI's `ReasoningEffort` enum and OpenRouter's reasoning guide both list
+/// `none` alongside the effort levels, and OpenRouter documents it as
+/// "Disables reasoning entirely": the same request `reasoning.enabled: false`
+/// makes. It maps to an explicit thinking-off control so it also beats a
+/// provider's configured default. `minimal` and `max` have no verified
+/// Anthropic thinking-budget mapping and stay incompatible.
+fn parse_effort_control(value: &str) -> Result<RequestedThinking, AnthropicAdapterError> {
+    if value == "none" {
+        return Ok(RequestedThinking::Disabled);
+    }
+    parse_effort(value)
+        .map(RequestedThinking::Effort)
+        .ok_or(AnthropicAdapterError::Incompatible("reasoning effort"))
 }
 
 fn parse_effort(value: &str) -> Option<ReasoningEffort> {

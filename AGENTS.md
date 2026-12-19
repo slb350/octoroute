@@ -217,7 +217,13 @@ state of the last step tried.
   blocks, tool and function objects, and the `reasoning` object, not only to
   the top level: a dropped nested key hands the caller a plausible answer to
   a request it did not make. The adapter maps `reasoning.effort`,
-  `reasoning.enabled`, and `reasoning.max_tokens` to thinking controls.
+  `reasoning.enabled`, and `reasoning.max_tokens` to thinking controls; the
+  documented `none` effort level (OpenAI's `ReasoningEffort` enum and
+  OpenRouter's reasoning guide list it, describing it as disabling reasoning
+  entirely) maps to the same explicit thinking-off control as
+  `reasoning.enabled: false`, including beating a provider-configured default,
+  while `minimal` and `max` have no verified thinking-budget mapping and stay
+  `incompatible`.
   It accepts `reasoning.exclude: false` and rejects `reasoning.exclude: true`
   as `incompatible`. Coding-harness ergonomics accepted explicitly:
   `stream_options` (`include_usage`), echoed assistant `reasoning_content`,
