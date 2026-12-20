@@ -110,6 +110,11 @@ fn nested_reasoning(
         }
         return Ok(Some(RequestedThinking::Disabled));
     }
+    // The mirror image: `enabled: true` with the `none` effort turns reasoning
+    // on and off at once, so neither reading is the caller's request.
+    if enabled == Some(true) && effort == Some(RequestedThinking::Disabled) {
+        return Err(AnthropicAdapterError::Incompatible("reasoning"));
+    }
     Ok(match (effort, budget) {
         (Some(effort), _) => Some(effort),
         (_, Some(budget)) => Some(RequestedThinking::Budget(budget)),

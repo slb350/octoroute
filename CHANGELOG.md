@@ -23,7 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `reasoning: {"effort": "none"}` now translate to an explicit thinking-off
   control that also beats a provider-configured `reasoning_effort` default,
   exactly like `enabled: false`; `effort: "none"` with a `reasoning.max_tokens`
-  budget still fails closed as the documented mutually-exclusive pair, and
+  budget still fails closed as the documented mutually-exclusive pair,
+  `effort: "none"` with `enabled: true` fails closed as a contradiction (the
+  mirror of `enabled: false` with an effort level), and
   `minimal`/`max` remain `incompatible` because no verified Anthropic
   thinking-budget mapping exists for them.
 

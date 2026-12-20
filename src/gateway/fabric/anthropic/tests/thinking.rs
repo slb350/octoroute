@@ -131,12 +131,6 @@ fn an_explicit_none_effort_disables_thinking() {
         translate(chat(
             json!({"max_tokens": 100_000, "reasoning": {"effort": "none"}}),
         )),
-        // The specific `effort` control wins over `enabled: true`, exactly as
-        // an effort level does today.
-        translate(chat(json!({
-            "max_tokens": 100_000,
-            "reasoning": {"effort": "none", "enabled": true}
-        }))),
         // Two controls that both ask for reasoning off agree rather than
         // contradict; only an effort level or a budget conflicts with `false`.
         translate(chat(json!({
@@ -290,6 +284,9 @@ fn contradictory_or_unmappable_reasoning_controls_fail_closed() {
         json!({"effort": "high", "max_tokens": 2_000}),
         json!({"effort": "none", "max_tokens": 2_000}),
         json!({"enabled": false, "effort": "high"}),
+        // The mirror image: reasoning turned on and off in one object. Picking
+        // either side hands the caller an answer to a request it did not make.
+        json!({"enabled": true, "effort": "none"}),
         json!({"effort": "minimal"}),
         json!({"enabled": "yes"}),
         json!({"max_tokens": 0}),

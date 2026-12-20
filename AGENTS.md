@@ -221,7 +221,8 @@ state of the last step tried.
   documented `none` effort level (OpenAI's `ReasoningEffort` enum and
   OpenRouter's reasoning guide list it, describing it as disabling reasoning
   entirely) maps to the same explicit thinking-off control as
-  `reasoning.enabled: false`, including beating a provider-configured default,
+  `reasoning.enabled: false`, including beating a provider-configured default;
+  `none` with `reasoning.enabled: true` contradicts itself and fails closed,
   while `minimal` and `max` have no verified thinking-budget mapping and stay
   `incompatible`.
   It accepts `reasoning.exclude: false` and rejects `reasoning.exclude: true`
