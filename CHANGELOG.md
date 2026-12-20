@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Refresh the lockfile with 23 MSRV-compatible changes. Led by `rustls`
+  0.23.48 → 0.23.49 (TLS 1.3 client key-share prediction, secure-first
+  server key-exchange preference, and a fix for the 0.23.45 regression
+  where a server rejected a post-`HelloRetryRequest` second `ClientHello`
+  that dropped `pre_shared_key`), `hyper` 1.13.0 → 1.13.1 (http1 100
+  Continue write ordering and `OnUpgrade` cancellation, http2 early-EOF
+  propagation), and `tokio` 1.54.1 → 1.54.2 (runtime waker panic-safety
+  fixes). Build-only `cc` 1.13.0 → 1.15.0 with `find-msvc-tools` 0.1.18,
+  `getrandom` 0.4.3 → 0.4.4 (with `r-efi` 6 → 7.2.0), `rand` 0.10.4 →
+  0.10.5 (weighted-index overflow fixes), the `tracing` 0.1.44 → 0.1.45
+  family, and `libc`, `socket2`, `mio`, `indexmap`, `smallvec`,
+  `httpdate`, `hyper-rustls`, `hyper-util`, `rustc-hash`, and `cpufeatures`
+  point releases; the unused `syn` 2.0.119 lock entry is dropped.
+  `cargo audit` and `osv-scanner` are clean before and after; no manifest
+  requirement changes, and every advisory floor still resolves above its
+  vulnerable range.
+
 ### Fixed
 
 - **OpenAI-to-Anthropic translation accepts the documented `none` reasoning
