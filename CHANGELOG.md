@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.2.3] - 2026-12-20
+
 ### Changed
 
 - Refresh the lockfile with 23 MSRV-compatible changes. Led by `rustls`
