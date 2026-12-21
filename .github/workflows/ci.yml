@@ -5,8 +5,6 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
-  schedule:
-    - cron: '17 9 5 * *'
   workflow_dispatch:
 
 concurrency:
@@ -24,7 +22,7 @@ permissions:
 jobs:
   test:
     name: Test Suite
-    if: &regular_ci github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
+    if: &regular_ci github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -131,8 +129,8 @@ jobs:
   # Ordinary PR CI runs diff-scoped mutation testing on changed production lines
   # (or owning-file scoping for unit-test-only PRs), split between library targets
   # and `src/main.rs`, and never auto-escalates to a full sweep. Pushes to main
-  # skip mutation testing (PRs already gate changes). Monthly and manual runs
-  # always execute the full library + binary sweep.
+  # skip mutation testing (PRs already gate changes). Manual runs execute the
+  # full library + binary sweep.
   mutation-policy:
     name: Mutation policy
     runs-on: ubuntu-latest
@@ -152,7 +150,7 @@ jobs:
           fetch-depth: 0
 
       - name: Test mutation workflow
-        if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
+        if: *regular_ci
         run: python3 -B -m unittest discover -s scripts -p 'test_mutants_*.py'
 
       - name: Classify mutation scope

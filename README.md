@@ -297,9 +297,8 @@ post-merge sweeps). On `pull_request`, changes to non-test production code under
 (`.cargo/mutants-bin.toml`, `--bins --test main_process`); unit-test-only PRs
 run `--file` on their owning production file(s), while docs, dependency, and
 cross-cutting test/fixture-only PRs skip mutation testing rather than escalating
-to a full sweep. Manual dispatch and the monthly schedule on the fifth day
-sweep both the library and binary targets. Failures retain bounded reports
-for reference. Automated repair PRs have stopped.
+to a full sweep. The monthly mutation sweep and automated repair PRs ended
+when the project reached end of life.
 `just mutants` (or `./scripts/mutants-run.sh`) remains the explicit local
 equivalent.
 

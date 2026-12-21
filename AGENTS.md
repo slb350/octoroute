@@ -14,7 +14,8 @@ and metric-inventory tests read it from the crate root.
 Octoroute reached end of life on December 21, 2026. See the [README](README.md).
 The previous standing authorization for maintenance, merges, releases and
 deployment has ended. Keep the Codex maintenance jobs, Octoroute-specific
-Jobsy jobs and Dependabot updates disabled. The monthly CI sweep is read-only.
+Jobsy jobs and Dependabot updates disabled. The monthly CI schedule was
+removed for archival. Keep the GitHub repository archived.
 
 ## Project overview
 
@@ -467,9 +468,9 @@ cross-cutting test/fixture-only PRs skip on the PR rather than escalating to a
 full sweep. One Python classifier (`scripts/mutants_scope.py`) owns this policy
 and `scripts/mutants_ci.py` executes the split passes and merges repair reports;
 Git fixture checks run with workflow tests rather than in every Cargo mutation
-test invocation. Manual dispatch and the monthly schedule on the fifth at 09:17
-UTC always run the full library + binary sweep. Scheduled and manual runs omit
-ordinary CI jobs. Failures retain only the three bounded repair reports.
+test invocation. The manual dispatch configuration runs the full library and
+binary sweep and omits ordinary CI jobs. Failures retain only the three bounded
+repair reports.
 The Jobsy repair job is paused.
 
 - `.cargo/mutants.toml` configures library mutation (`exclude_globs =
