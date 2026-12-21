@@ -9,6 +9,13 @@ This AGENTS.md is the tracked, authoritative instruction file for agents working
 Keep AGENTS.md in the published Cargo package. The source-layout, response-header,
 and metric-inventory tests read it from the crate root.
 
+## End of life
+
+Octoroute reached end of life on December 21, 2026. See the [README](README.md).
+The previous standing authorization for maintenance, merges, releases and
+deployment has ended. Keep the Codex maintenance jobs, Octoroute-specific
+Jobsy jobs and Dependabot updates disabled. The monthly CI sweep is read-only.
+
 ## Project overview
 
 Octoroute v4 is a Rust/Axum session-, capacity-, and quota-aware inference
@@ -462,9 +469,8 @@ and `scripts/mutants_ci.py` executes the split passes and merges repair reports;
 Git fixture checks run with workflow tests rather than in every Cargo mutation
 test invocation. Manual dispatch and the monthly schedule on the fifth at 09:17
 UTC always run the full library + binary sweep. Scheduled and manual runs omit
-ordinary CI jobs. Failures retain only the three bounded repair reports for
-Jobsy's `octoroute-mutation-repair` job, which repairs the survivors through a
-draft pull request on the sixth.
+ordinary CI jobs. Failures retain only the three bounded repair reports.
+The Jobsy repair job is paused.
 
 - `.cargo/mutants.toml` configures library mutation (`exclude_globs =
   ["src/main.rs"]`, `additional_cargo_args = ["--lib", "--test", "gateway"]`),
@@ -616,56 +622,16 @@ The production hardening contract is `docs/security.md`.
   provider credentials; never print or commit them.
 - Start with `cargo run --release -- --config config.laptop.toml`.
 
-## Scheduled maintenance
+## Maintenance records
 
-Jobsy on homelab-ai-1 runs this repository's scheduled maintenance as a weekly dependency-security job and a weekly improvement job. Each works in a fresh checkout of main and opens a draft pull request from a `jobsy/` branch. Mutation testing runs in CI on the pull request, scoped by the mutation policy above.
-
-A daily Jobsy review job reviews each open `jobsy/` pull request against this file, fixes it on its own branch when it is not solid, and merges it with a merge commit once every check on the reviewed head has passed; Jobsy refuses the merge otherwise. A weekly Jobsy release job decides under the release rules in this file whether the merged work warrants a release, and if so opens a `jobsy/release/` pull request that bumps the version and moves the changelog entries. When that pull request merges, Jobsy pushes the annotated tag `vX.Y.Z` on the merge commit, and `publish-crate.yml` publishes that commit to crates.io through trusted publishing; `release.yml` builds the GitHub release from the same tag. `publish-crate.yml` runs in the `release` environment, which deploys only from `v*` tags; a repository ruleset lets only admins create, move or delete a `v*` tag, and the crate's crates.io trusted publisher requires the environment. No Jobsy job pushes main directly or publishes from its own host.
-
-Maintenance decisions that still hold:
-
-- Dependabot checks Cargo and GitHub Actions for version updates weekly, Saturday at 9:00 PM America/Los_Angeles. Scheduled version updates exclude semver-major releases; this exclusion does not apply to Dependabot security updates.
 - The 2026-09-19 maintenance release preserved PR #21's reviewed lockfile
   update and added a direct `rustls >=0.23.45` manifest floor. A lockfile-only
   security update is insufficient when published library consumers could
   otherwise resolve a vulnerable transitive version.
-- Runtime security fixes warrant a patch release; docs/test/CI/dev-only changes
-  do not.
-- Linked runtime dependency correctness fixes (such as HTTP parsing and header
-  validation) also warrant a patch release even when security audits are clean.
-  Describe the actual fixes without claiming an unreported security advisory.
 - Mutation checkout depth expressions must return string literals (`'0'` /
   `'1'`): numeric zero is falsy in GitHub expressions and loses the diff base.
 - GitHub Actions use immutable commit pins with human-readable release comments,
   read-only default permissions, and pinned installer versions.
-
-### Weekly Codex maintenance
-
-**Octoroute Weekly PRs, Release & Deployment**
-(`octoroute-weekly-maintenance-release`) is a local Codex automation for this
-repository. It runs Sundays at noon America/Los_Angeles. Its saved configuration
-owns the schedule and operating instructions.
-
-Steve's standing approval covers these actions on each scheduled run.
-
-- Fast-forward a clean local `main`, review open PRs, and push bounded repairs
-  to eligible PR branches. Close demonstrably stale or superseded PRs. Merge
-  needed changes only after resolving confirmed findings and verifying that
-  CI passed on the exact reviewed head. Preserve unrelated work in an isolated
-  checkout and land repository changes through PRs.
-- Prepare or finish a warranted patch release through a version and changelog
-  PR. After package verification, CI, and merge, push an annotated `vX.Y.Z`
-  tag on the release merge commit. Let GitHub Actions publish through the
-  existing trusted publishing workflow and verify the crate and all four
-  release archives.
-- Upgrade the existing running instance in place with a verified release and
-  restart that service once its host, service, artifact, and listener are
-  recorded in the saved job or an accepted deployment record. Preserve the
-  live configuration and credentials. Keep a verified rollback copy and check
-  the running version, health, authenticated readiness, routes, metrics, and
-  routing canaries after restart. Restore and verify the previous version if
-  these checks regress. Until a target is confirmed, report deployment as
-  blocked. See [deployment and canary procedure](docs/deployment.md).
 
 The accepted existing gateway is homelab-1 (`192.168.68.73`),
 `octoroute.service`, `/opt/octoroute/bin/octoroute`, listening on
@@ -673,14 +639,6 @@ The accepted existing gateway is homelab-1 (`192.168.68.73`),
 `hosts/homelab-1/octoroute/README.md` owns its installation, policy and rollback
 record. Verify that record and the live instance before each upgrade, preserve
 its private dotenv and configuration, and use the release-matched v4 canary.
-
-Jobsy continues its dependency-security, weekly improvement, daily PR review,
-and weekly release schedules. The Codex job reuses existing Jobsy PRs, release
-tags, and CI evidence. Before editing, closing, or merging Jobsy-owned work,
-confirm the relevant job is idle and re-read the head and status immediately
-before the write. Check release-job activity before opening a release PR or
-pushing a tag, and prefer completing an eligible release PR. Defer a write
-when ownership or concurrent activity is unclear.
 
 Use current primary documentation for Axum, reqwest, OpenRouter, Anthropic, and
 llama.cpp contracts. Check an appropriate MCP first; if none is available, use

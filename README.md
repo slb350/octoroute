@@ -1,5 +1,8 @@
 # Octoroute
 
+> **End of life as of December 21, 2026.** Octoroute is no longer maintained.
+> There will be no further updates, including bug fixes or security patches.
+
 Octoroute v4 is a session-, capacity-, and quota-aware inference fabric for
 local homelab pools, cloud/subscription HTTP providers, one-shot Codex CLI
 workers, and non-proxied native CLI lanes behind one authenticated gateway and
@@ -295,8 +298,8 @@ post-merge sweeps). On `pull_request`, changes to non-test production code under
 run `--file` on their owning production file(s), while docs, dependency, and
 cross-cutting test/fixture-only PRs skip mutation testing rather than escalating
 to a full sweep. Manual dispatch and the monthly schedule on the fifth day
-always sweep both the library and binary targets, retaining bounded repair
-reports for the following day's `octoroute-mutation-repair` draft PR.
+sweep both the library and binary targets. Failures retain bounded reports
+for reference. Automated repair PRs have stopped.
 `just mutants` (or `./scripts/mutants-run.sh`) remains the explicit local
 equivalent.
 
